@@ -2164,10 +2164,18 @@ mod tests {
         // glob braces & **/, regex + context + files_only grep, and ANSI stripping in shell.
         assert!(glob_match("src/**/*.{rs,toml}", "src/main.rs"));
         assert!(glob_match("src/**/*.{rs,toml}", "src/a/b/Cargo.toml"));
+        // Regex search depends on `rg`; without it the tool must explain the literal fallback.
         let rg_ctx =
-            execute(&t.0, &json!({"op":"grep_files","pattern":"BETA_[A-Z]+","regex":true,"context":1,"glob":"*.rs"}))
-                .unwrap();
-        assert!(rg_ctx.contains("code.rs:2- alpha") && rg_ctx.contains("code.rs:3: BETA_NEW"), "{rg_ctx}");
+            execute(&t.0, &json!({"op":"grep_files","pattern":"BETA_[A-Z]+","regex":true,"context":1,"glob":"*.rs"}));
+        if Command::new("rg").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+            let rg_ctx = rg_ctx.unwrap();
+            assert!(rg_ctx.contains("code.rs:2- alpha") && rg_ctx.contains("code.rs:3: BETA_NEW"), "{rg_ctx}");
+        } else {
+            let err = rg_ctx.unwrap_err();
+            assert!(err.contains("requires `rg`") && err.contains("regex:false"), "{err}");
+        }
+        let literal = execute(&t.0, &json!({"op":"grep_files","pattern":"BETA_NEW","glob":"*.rs"})).unwrap();
+        assert!(literal.contains("code.rs:3:") && literal.contains("BETA_NEW"), "{literal}");
         let files = execute(&t.0, &json!({"op":"grep_files","pattern":"foo = 2","files_only":true})).unwrap();
         assert_eq!(files, "win.txt");
 

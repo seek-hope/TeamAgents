@@ -199,7 +199,7 @@ teamagents approve "$approval_id"
 
 TeamAgents 直接在本地宿主机环境中运行工具和 Shell 命令（不启用系统沙箱），默认以项目工作区作为工作目录，并继承宿主机的完整环境变量（`PATH`、`HOME`、本地工具链、Git、SSH 与网络）。
 
-`read_file`、`edit_lines`、`edit_file`、`apply_patch`、`list_dir` 与 `grep_files` 支持工作区相对路径、绝对路径及 `~/...` 路径，并可直接访问符号链接与 `.git` 目录。`read_file` 默认输出每页 400 行 / 32 KiB 的 `LINE:HASH|` 行哈希锚点分页内容（`line_numbers:false` 返回上限 8 MiB 的原始文本）；`edit_lines` 按行哈希锚点执行原子批编辑，`edit_file`（支持 `replace_all`）与 `apply_patch` 单文件上限 8 MiB 并采用原子写回；`grep_files` 支持 `regex`、`context`（0–5）、`files_only` 与 `rg` 快速路径，`list_dir` 支持 `glob` 过滤。
+`read_file`、`edit_lines`、`edit_file`、`apply_patch`、`list_dir` 与 `grep_files` 支持工作区相对路径、绝对路径及 `~/...` 路径，并可直接访问符号链接与 `.git` 目录。`read_file` 默认输出每页 400 行 / 32 KiB 的 `LINE:HASH|` 行哈希锚点分页内容（`line_numbers:false` 返回上限 8 MiB 的原始文本）；`edit_lines` 按行哈希锚点执行原子批编辑，`edit_file`（支持 `replace_all`）与 `apply_patch` 单文件上限 8 MiB 并采用原子写回；`grep_files` 支持 `regex`（需要 `PATH` 中有 `rg`；字面量搜索无需 `rg`）、`context`（0–5）、`files_only` 与 `rg` 快速路径，`list_dir` 支持 `glob` 过滤。
 
 Shell 命令支持模型自选 `timeout_ms`（`100..=600_000` 毫秒，默认 60 秒；超时返回 `exit 124` 及部分输出），在退出或超时时清理整个进程组，清理 ANSI 控制序列，并对 stdout / stderr 采用各流 128 KiB 的首尾保留中间截断（前 64 KiB + 后 64 KiB），输出截断后命令仍可继续运行。
 
