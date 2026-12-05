@@ -25,7 +25,7 @@ fn read_daemon_request(conn: &mut UnixStream) -> Value {
     let hello: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["body"], json!({"op":"hello"}));
-    let mut welcome = json!({"protocol": 3});
+    let mut welcome = json!({"protocol": 3,"whiteboard_mentions":true});
     if hello["query_provider"] == true {
         welcome["provider"] = json!("api");
         welcome["model_settings"] = json!(true);
@@ -368,7 +368,7 @@ fn tui_submits_cjk_approves_resizes_clicks_deletes_and_exits_cleanly() {
                             "stage_status": "done", "kind": "root", "prompt": "修复 parser",
                             "result": "Round 2 tests added.", "round": 2,
                             "continuation_node": "c1", "continuation_agent": "worker",
-                            "continuation_kind": "leaf", "turns_used": 1, "turn_budget": 32, "sandbox": "direct"
+                            "continuation_kind": "leaf", "turns_used": 1, "turn_budget": 32
                         }
                     ]);
                     json!({"id": "r1", "node": "c1"})
@@ -378,6 +378,7 @@ fn tui_submits_cjk_approves_resizes_clicks_deletes_and_exits_cleanly() {
                     assert_eq!(body["key"], "ui:note");
                     assert_eq!(body["mode"], "set");
                     assert_eq!(body["content"], "hello_board");
+                    assert_eq!(body["mentions"], json!(["@worker", "@all"]));
                     wb_seq += 1;
                     seen_wb_write = true;
                     let entry = json!({
@@ -388,7 +389,7 @@ fn tui_submits_cjk_approves_resizes_clicks_deletes_and_exits_cleanly() {
                         "round": 2,
                         "version": 1,
                         "seq": wb_seq,
-                        "status": "active"
+                        "status": "active", "freshness": "outdated", "outdated_streak": 1
                     });
                     whiteboard = vec![entry.clone()];
                     json!({"whiteboard": true, "op": "wb_write", "ok": true, "mode": "set", "key": "ui:note", "seq": wb_seq, "entry": entry})
@@ -402,7 +403,6 @@ fn tui_submits_cjk_approves_resizes_clicks_deletes_and_exits_cleanly() {
                             "result": "Round 2 tests added.", "round": 2, "turns_used": 1, "turn_budget": 32,
                             "continuation_node": "c1", "continuation_agent": "worker",
                             "continuation_kind": "leaf",
-                            "sandbox": "direct",
                             "whiteboard_seq": wb_seq,
                             "whiteboard": whiteboard.clone(),
                             "rounds": [
@@ -540,14 +540,12 @@ fn tui_submits_cjk_approves_resizes_clicks_deletes_and_exits_cleanly() {
     master.flush().unwrap();
     wait_for_text(&output, 0, 112, 32, "Round 2 tests added.", timeout);
 
-    // Toggle /staged on and edit/inspect collaborative whiteboard via /wb.
+    // Edit/inspect collaborative whiteboard via /wb.
     let after_cont_screen = output.0.lock().unwrap().len();
-    master.write_all("/staged on\r".as_bytes()).unwrap();
+    master.write_all("/wb set ui:note hello_board --mention @worker --mention @all\r".as_bytes()).unwrap();
     master.flush().unwrap();
-    wait_for_text(&output, after_cont_screen, 112, 32, "· staged", timeout);
-    master.write_all("/wb set ui:note hello_board\r".as_bytes()).unwrap();
-    master.flush().unwrap();
-    wait_for_text(&output, after_cont_screen, 112, 32, "hello_board", timeout);
+    let board = wait_for_text(&output, after_cont_screen, 112, 32, "outdated_streak: 1/2", timeout);
+    assert!(board.text().contains("freshness: outdated"));
     // Switch back to Summary tab (Alt+1) before returning to New session via Ctrl+N.
     master.write_all(b"\x1b1").unwrap();
     master.flush().unwrap();
@@ -561,9 +559,12 @@ fn tui_submits_cjk_approves_resizes_clicks_deletes_and_exits_cleanly() {
     let (r1_col, r1_row) = blank_again.find_cell("修复").expect("r1 visible in sidebar");
     send_sgr_click(&mut master, r1_col + 1, r1_row);
     wait_for_text(&output, after_cont, 112, 32, "Round 2 tests added.", timeout);
-    // Focus Inspector (Tab from Sidebar) so narrow viewport renders Inspector + "☰ Sessions" pill.
-    master.write_all(b"\t").unwrap();
-    master.flush().unwrap();
+    // Click a rendered inspector tab and wait for its content before resizing.
+    let wide_screen = wait_for_text(&output, 0, 112, 32, "Round 2 tests added.", timeout);
+    let (board_col, board_row) = wide_screen.find_cell("Board").expect("Board tab visible");
+    let before_board = output.0.lock().unwrap().len();
+    send_sgr_click(&mut master, board_col + 1, board_row);
+    wait_for_text(&output, before_board, 112, 32, "hello_board", timeout);
 
     // Resize PTY across the 96-col responsive breakpoint and verify SGR click on exact rendered tab coordinates.
     let offset = output.0.lock().unwrap().len();

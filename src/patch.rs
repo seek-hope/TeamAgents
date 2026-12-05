@@ -1,8 +1,11 @@
-//! Codex V4A `apply_patch` parser and atomic sandbox-pinned workspace patcher.
-use crate::{sandbox, Result};
+//! Codex V4A `apply_patch` parser and atomic local workspace patcher.
+use crate::{
+    tools::{find_nearest_window, format_hash_window, open_regular_local, resolve_local_path},
+    Result,
+};
 use std::{
     collections::HashSet,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, Metadata, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -154,7 +157,7 @@ fn is_file_header(line: &str) -> bool {
 fn clean_path_arg(raw: &str, label: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(format!("apply_patch {label} requires a relative path"));
+        return Err(format!("apply_patch {label} requires a path"));
     }
     Ok(trimmed.to_owned())
 }
@@ -189,12 +192,8 @@ fn version(m: &Metadata) -> (u64, u64, u64, i64, i64) {
     (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec())
 }
 
-fn load_regular_text(dir: &File, target: &Path) -> Result<(String, Metadata)> {
-    let f = sandbox::open_regular(dir, target)?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("expected a regular file".into());
-    }
+fn load_regular_text(target: &Path) -> Result<(String, Metadata)> {
+    let (f, meta) = open_regular_local(target)?;
     if meta.len() > FILE_LIMIT as u64 {
         return Err("file exceeds 8 MiB limit".into());
     }
@@ -210,7 +209,9 @@ fn find_subsequence(haystack: &[String], needle: &[String], start: usize, eof: b
     if needle.is_empty() {
         return Some(if eof { haystack.len() } else { start.min(haystack.len()) });
     }
-    if needle.len() > haystack.len() {
+    // Forward-only search: a hunk may only match at or after the cursor, never wrap around to
+    // earlier content, so a stale cursor cannot silently re-apply a patch near the file start.
+    if start > haystack.len() || needle.len() > haystack.len() - start {
         return None;
     }
     let matches_exact = |slice: &[String]| slice.iter().zip(needle.iter()).all(|(a, b)| a == b);
@@ -230,11 +231,6 @@ fn find_subsequence(haystack: &[String], needle: &[String], start: usize, eof: b
             _ => matches_trim(slice),
         };
         if let Some(pos) = (start..=haystack.len() - needle.len()).find(|&idx| pred(&haystack[idx..idx + needle.len()]))
-        {
-            return Some(pos);
-        }
-        if let Some(pos) =
-            (0..start.min(haystack.len() - needle.len() + 1)).find(|&idx| pred(&haystack[idx..idx + needle.len()]))
         {
             return Some(pos);
         }
@@ -258,14 +254,27 @@ fn apply_chunks(path: &str, original: &str, chunks: &[UpdateChunk]) -> Result<(S
     let mut deletions = 0usize;
     let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
 
-    for chunk in chunks {
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let mut cursor = search_from;
         if let Some(anchor) = chunk.context.as_deref() {
-            if let Some(pos) = (search_from..lines.len())
-                .find(|&idx| lines[idx].trim() == anchor.trim())
-                .or_else(|| (0..lines.len()).find(|&idx| lines[idx].trim() == anchor.trim()))
-            {
+            let trimmed = anchor.trim();
+            if let Some(pos) = (search_from..lines.len()).find(|&idx| lines[idx].trim() == trimmed) {
                 cursor = pos + 1;
+            } else {
+                // Fall back to a unique substring match forward from `search_from` (e.g. shortened function signature).
+                let sub_matches: Vec<usize> = if !trimmed.is_empty() {
+                    (search_from..lines.len()).filter(|&idx| lines[idx].contains(trimmed)).collect()
+                } else {
+                    Vec::new()
+                };
+                if sub_matches.len() == 1 {
+                    cursor = sub_matches[0] + 1;
+                } else {
+                    return Err(format!(
+                        "failed to find `@@ {anchor}` anchor in {path} (from line {})",
+                        search_from + 1
+                    ));
+                }
             }
         }
         let mut pattern = Vec::new();
@@ -293,8 +302,17 @@ fn apply_chunks(path: &str, original: &str, chunks: &[UpdateChunk]) -> Result<(S
             search_from = idx;
             continue;
         }
-        let found = find_subsequence(&lines, &pattern, cursor, chunk.is_end_of_file)
-            .ok_or_else(|| format!("failed to find expected lines in {path}"))?;
+        let Some(found) = find_subsequence(&lines, &pattern, cursor, chunk.is_end_of_file) else {
+            let pat_refs: Vec<&str> = pattern.iter().map(String::as_str).collect();
+            let region = find_nearest_window(&lines, &pat_refs, 14)
+                .map(|(s, e)| format!("\nClosest region:\n{}", format_hash_window(&lines, s, e)))
+                .unwrap_or_default();
+            return Err(format!(
+                "failed to find expected lines in {path} (hunk {} from line {}){region}",
+                chunk_idx + 1,
+                cursor + 1
+            ));
+        };
         if let Some(prev) = replacements.last() {
             if found < prev.1 {
                 return Err(format!("overlapping patch hunks in {path}"));
@@ -328,15 +346,19 @@ impl Drop for StagedTemp {
 }
 
 enum PlannedAction {
-    WriteNew { rel: PathBuf, content: String, label: String },
-    Overwrite { rel: PathBuf, content: String, meta: Metadata, label: String },
-    Move { src: PathBuf, dst: PathBuf, content: String, meta: Metadata, label: String },
-    Delete { rel: PathBuf, meta: Metadata, label: String },
+    WriteNew { target: PathBuf, content: String, label: String },
+    Overwrite { target: PathBuf, content: String, meta: Metadata, label: String },
+    Move { src: PathBuf, dst: PathBuf, content: String, src_meta: Metadata, mode: u32, label: String },
+    Delete { target: PathBuf, meta: Metadata, label: String },
+}
+
+fn require_parent(target: &Path) -> Result<&Path> {
+    let _ = target.file_name().ok_or("path must name a file")?;
+    target.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| "path must name a file".into())
 }
 
 pub(crate) fn apply_patch(workspace: &Path, patch_text: &str) -> Result<String> {
     let ops = parse_patch(patch_text)?;
-    let lock = sandbox::Lock::workspace(workspace)?;
     let mut seen_paths = HashSet::new();
     let mut planned = Vec::with_capacity(ops.len());
 
@@ -344,11 +366,11 @@ pub(crate) fn apply_patch(workspace: &Path, patch_text: &str) -> Result<String> 
     for op in ops {
         match op {
             PatchOp::Add { path, lines } => {
-                let rel = PathBuf::from(&path);
-                if !seen_paths.insert(rel.clone()) {
+                let target = resolve_local_path(workspace, &path)?;
+                if !seen_paths.insert(target.clone()) {
                     return Err(format!("duplicate path in apply_patch: {path}"));
                 }
-                let (_dir, target) = lock.ensure_parent(&rel)?;
+                require_parent(&target)?;
                 if fs::symlink_metadata(&target).is_ok() {
                     return Err(format!("cannot add existing file: {path}"));
                 }
@@ -360,45 +382,58 @@ pub(crate) fn apply_patch(workspace: &Path, patch_text: &str) -> Result<String> 
                 if content.len() > FILE_LIMIT {
                     return Err(format!("added file {path} exceeds 8 MiB limit"));
                 }
-                planned.push(PlannedAction::WriteNew { rel, content, label: format!("A {path} (+{adds})") });
+                planned.push(PlannedAction::WriteNew { target, content, label: format!("A {path} (+{adds})") });
             }
             PatchOp::Delete { path } => {
-                let rel = PathBuf::from(&path);
-                if !seen_paths.insert(rel.clone()) {
+                let target = resolve_local_path(workspace, &path)?;
+                if !seen_paths.insert(target.clone()) {
                     return Err(format!("duplicate path in apply_patch: {path}"));
                 }
-                let (dir, target) = lock.parent(&rel)?;
-                let (_text, meta) = load_regular_text(&dir, &target)?;
-                planned.push(PlannedAction::Delete { rel, meta, label: format!("D {path}") });
+                let link_meta = fs::symlink_metadata(&target).map_err(|e| format!("open file: {e}"))?;
+                let (_text, _) = load_regular_text(&target)?;
+                planned.push(PlannedAction::Delete { target, meta: link_meta, label: format!("D {path}") });
             }
             PatchOp::Update { path, move_to, chunks } => {
-                let src = PathBuf::from(&path);
+                let src = resolve_local_path(workspace, &path)?;
                 if !seen_paths.insert(src.clone()) {
                     return Err(format!("duplicate path in apply_patch: {path}"));
                 }
-                let (dir, target) = lock.parent(&src)?;
-                let (original, meta) = load_regular_text(&dir, &target)?;
-                let (content, adds, dels) =
-                    if chunks.is_empty() { (original, 0, 0) } else { apply_chunks(&path, &original, &chunks)? };
                 if let Some(dst_str) = move_to {
-                    let dst = PathBuf::from(&dst_str);
+                    let src_meta = fs::symlink_metadata(&src).map_err(|e| format!("open file: {e}"))?;
+                    let (original, content_meta) = load_regular_text(&src)?;
+                    let (content, adds, dels) =
+                        if chunks.is_empty() { (original, 0, 0) } else { apply_chunks(&path, &original, &chunks)? };
+                    let dst = resolve_local_path(workspace, &dst_str)?;
                     if !seen_paths.insert(dst.clone()) {
                         return Err(format!("duplicate path in apply_patch: {dst_str}"));
                     }
-                    let (_dst_dir, dst_target) = lock.ensure_parent(&dst)?;
-                    if fs::symlink_metadata(&dst_target).is_ok() {
+                    require_parent(&dst)?;
+                    if fs::symlink_metadata(&dst).is_ok() {
                         return Err(format!("Move to destination already exists: {dst_str}"));
                     }
                     planned.push(PlannedAction::Move {
                         src,
                         dst,
                         content,
-                        meta,
+                        src_meta,
+                        mode: content_meta.mode() & 0o777,
                         label: format!("R {path} -> {dst_str} (+{adds}/-{dels})"),
                     });
                 } else {
+                    // Resolve symlinks for in-place update so edits modify the target without replacing the link.
+                    let target = match fs::symlink_metadata(&src) {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            fs::canonicalize(&src).map_err(|e| format!("resolve symlink: {e}"))?
+                        }
+                        Ok(_) => src,
+                        Err(e) => return Err(format!("open file: {e}")),
+                    };
+                    require_parent(&target)?;
+                    let (original, meta) = load_regular_text(&target)?;
+                    let (content, adds, dels) =
+                        if chunks.is_empty() { (original, 0, 0) } else { apply_chunks(&path, &original, &chunks)? };
                     planned.push(PlannedAction::Overwrite {
-                        rel: src,
+                        target,
                         content,
                         meta,
                         label: format!("M {path} (+{adds}/-{dels})"),
@@ -411,38 +446,38 @@ pub(crate) fn apply_patch(workspace: &Path, patch_text: &str) -> Result<String> 
     let mut summary = vec!["Success. Updated the following files:".to_owned()];
     for item in planned {
         match item {
-            PlannedAction::WriteNew { rel, content, label } => {
-                let (dir, target) = lock.ensure_parent(&rel)?;
-                publish_temp(&dir, &target, &content, None)?;
+            PlannedAction::WriteNew { target, content, label } => {
+                let parent = require_parent(&target)?;
+                fs::create_dir_all(parent).map_err(|e| format!("create parent dirs: {e}"))?;
+                publish_temp(parent, &target, &content, None)?;
                 summary.push(label);
             }
-            PlannedAction::Overwrite { rel, content, meta, label } => {
-                let (dir, target) = lock.parent(&rel)?;
+            PlannedAction::Overwrite { target, content, meta, label } => {
+                let parent = require_parent(&target)?;
                 let now = fs::symlink_metadata(&target).map_err(|e| format!("check before write: {e}"))?;
                 if version(&now) != version(&meta) {
-                    return Err(format!("file changed concurrently: {}", rel.display()));
+                    return Err(format!("file changed concurrently: {}", target.display()));
                 }
-                publish_temp(&dir, &target, &content, Some(meta.mode() & 0o777))?;
+                publish_temp(parent, &target, &content, Some(meta.mode() & 0o777))?;
                 summary.push(label);
             }
-            PlannedAction::Move { src, dst, content, meta, label } => {
-                let (_src_dir, src_target) = lock.parent(&src)?;
-                let now = fs::symlink_metadata(&src_target).map_err(|e| format!("check before move: {e}"))?;
-                if version(&now) != version(&meta) {
+            PlannedAction::Move { src, dst, content, src_meta, mode, label } => {
+                let now = fs::symlink_metadata(&src).map_err(|e| format!("check before move: {e}"))?;
+                if version(&now) != version(&src_meta) {
                     return Err(format!("file changed concurrently: {}", src.display()));
                 }
-                let (dst_dir, dst_target) = lock.ensure_parent(&dst)?;
-                publish_temp(&dst_dir, &dst_target, &content, Some(meta.mode() & 0o777))?;
-                fs::remove_file(&src_target).map_err(|e| format!("remove moved source {}: {e}", src.display()))?;
+                let dst_parent = require_parent(&dst)?;
+                fs::create_dir_all(dst_parent).map_err(|e| format!("create parent dirs: {e}"))?;
+                publish_temp(dst_parent, &dst, &content, Some(mode))?;
+                fs::remove_file(&src).map_err(|e| format!("remove moved source {}: {e}", src.display()))?;
                 summary.push(label);
             }
-            PlannedAction::Delete { rel, meta, label } => {
-                let (_dir, target) = lock.parent(&rel)?;
+            PlannedAction::Delete { target, meta, label } => {
                 let now = fs::symlink_metadata(&target).map_err(|e| format!("check before delete: {e}"))?;
                 if version(&now) != version(&meta) {
-                    return Err(format!("file changed concurrently: {}", rel.display()));
+                    return Err(format!("file changed concurrently: {}", target.display()));
                 }
-                fs::remove_file(&target).map_err(|e| format!("delete {}: {e}", rel.display()))?;
+                fs::remove_file(&target).map_err(|e| format!("delete {}: {e}", target.display()))?;
                 summary.push(label);
             }
         }
@@ -450,8 +485,8 @@ pub(crate) fn apply_patch(workspace: &Path, patch_text: &str) -> Result<String> 
     Ok(summary.join("\n"))
 }
 
-fn publish_temp(dir: &File, target: &Path, content: &str, mode: Option<u32>) -> Result<()> {
-    let tmp = sandbox::fd_path(dir).join(format!(".teamagents-{}", uuid::Uuid::new_v4()));
+fn publish_temp(parent: &Path, target: &Path, content: &str, mode: Option<u32>) -> Result<()> {
+    let tmp = parent.join(format!(".teamagents-{}", uuid::Uuid::new_v4()));
     let mut f = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -501,12 +536,12 @@ mod tests {
 +line one
 +line two
 *** Update File: lib.rs
-@@ fn alpha()
+@@
 -fn alpha() -> i32 {
 +fn alpha() -> i32 {
 -    1
 +    10
-@@ fn beta()
+@@ fn beta() -> i32 {
 -    2
 +    20
 *** Update File: old.txt
@@ -534,7 +569,75 @@ mod tests {
     }
 
     #[test]
-    fn apply_patch_preflights_atomically_and_blocks_escapes() {
+    fn named_anchor_resolves_duplicate_lines_forwards() {
+        let ws = Temp::new();
+        fs::write(ws.0.join("dup.rs"), "let a = 1;\ndup\nlet b = 2;\ndup\nlet c = 3;\n").unwrap();
+
+        let patch = "\
+*** Begin Patch
+*** Update File: dup.rs
+@@ let b = 2;
+-dup
++DUP
+*** End Patch";
+        assert!(apply_patch(&ws.0, patch).is_ok());
+        assert_eq!(fs::read_to_string(ws.0.join("dup.rs")).unwrap(), "let a = 1;\ndup\nlet b = 2;\nDUP\nlet c = 3;\n");
+    }
+
+    #[test]
+    fn stale_anchor_cannot_modify_a_matching_line_elsewhere() {
+        let ws = Temp::new();
+        let original = "first\nsame\nsecond\nsame\n";
+        fs::write(ws.0.join("sample"), original).unwrap();
+        let patch = "*** Begin Patch\n*** Update File: sample\n@@ missing\n-same\n+changed\n*** End Patch";
+        assert!(apply_patch(&ws.0, patch).is_err());
+        assert_eq!(fs::read_to_string(ws.0.join("sample")).unwrap(), original);
+    }
+
+    #[test]
+    fn hunks_never_search_backwards() {
+        let ws = Temp::new();
+        fs::write(ws.0.join("wrap.rs"), "alpha\nbeta\n").unwrap();
+
+        // The `alpha` pattern only exists before the cursor, so the second hunk must fail
+        // instead of wrapping around to the top of the file.
+        let patch = "\
+*** Begin Patch
+*** Update File: wrap.rs
+@@
+-beta
++gamma
+@@
+-alpha
++delta
+*** End Patch";
+        let err = apply_patch(&ws.0, patch).unwrap_err();
+        assert!(err.contains("failed to find expected lines"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(ws.0.join("wrap.rs")).unwrap(), "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn named_anchor_must_follow_the_cursor() {
+        let ws = Temp::new();
+        fs::write(ws.0.join("anchor.rs"), "fn a() {}\nfn b() {}\nbody\n").unwrap();
+
+        let patch = "\
+*** Begin Patch
+*** Update File: anchor.rs
+@@ fn b() {}
+-body
++edited
+@@ fn a() {}
+-fn a() {}
++fn A() {}
+*** End Patch";
+        let err = apply_patch(&ws.0, patch).unwrap_err();
+        assert!(err.contains("failed to find `@@ fn a() {}` anchor"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(ws.0.join("anchor.rs")).unwrap(), "fn a() {}\nfn b() {}\nbody\n");
+    }
+
+    #[test]
+    fn apply_patch_preflights_atomically_and_allows_local_paths() {
         let ws = Temp::new();
         let outside = Temp::new();
         fs::write(ws.0.join("a.txt"), "keep\n").unwrap();
@@ -556,14 +659,59 @@ mod tests {
         assert!(!ws.0.join("should_not_exist.txt").exists());
         assert_eq!(fs::read_to_string(ws.0.join("a.txt")).unwrap(), "keep\n");
 
-        // Rejects .git, symlink escape, and parent traversal.
-        for bad in [
-            "*** Begin Patch\n*** Update File: .git/config\n@@\n-orig\n+pwn\n*** End Patch",
-            "*** Begin Patch\n*** Add File: linkdir/pwn.txt\n+x\n*** End Patch",
-            "*** Begin Patch\n*** Add File: ../escape.txt\n+x\n*** End Patch",
-        ] {
-            assert!(apply_patch(&ws.0, bad).is_err());
-        }
-        assert_eq!(fs::read_to_string(ws.0.join(".git/config")).unwrap(), "orig\n");
+        // .git, symlink targets, relative .., and absolute paths are supported directly.
+        let outside_abs = outside.0.join("abs_added.txt");
+        let patch = format!(
+            "\
+*** Begin Patch
+*** Update File: .git/config
+@@
+-orig
++updated
+*** Add File: linkdir/via_link.txt
++linked
+*** Add File: ../{}/rel_out.txt
++rel
+*** Add File: {}
++abs
+*** End Patch",
+            outside.0.file_name().unwrap().to_str().unwrap(),
+            outside_abs.display()
+        );
+        apply_patch(&ws.0, &patch).unwrap();
+        assert_eq!(fs::read_to_string(ws.0.join(".git/config")).unwrap(), "updated\n");
+        assert_eq!(fs::read_to_string(outside.0.join("via_link.txt")).unwrap(), "linked\n");
+        assert_eq!(fs::read_to_string(outside.0.join("rel_out.txt")).unwrap(), "rel\n");
+        assert_eq!(fs::read_to_string(&outside_abs).unwrap(), "abs\n");
+    }
+
+    #[test]
+    fn anchor_substring_fallback_and_nearest_hashline_diagnostics_work() {
+        let ws = Temp::new();
+        fs::write(ws.0.join("mod.rs"), "pub fn compute_total(items: &[i32]) -> i32 {\n    let sum = 0;\n    sum\n}\n")
+            .unwrap();
+
+        let patch_sub = "\
+*** Begin Patch
+*** Update File: mod.rs
+@@ fn compute_total(items
+-    let sum = 0;
++    let sum: i32 = items.iter().sum();
+*** End Patch";
+        apply_patch(&ws.0, patch_sub).unwrap();
+        assert!(fs::read_to_string(ws.0.join("mod.rs")).unwrap().contains("items.iter().sum()"));
+
+        let bad_patch = "\
+*** Begin Patch
+*** Update File: mod.rs
+@@
+-    let sum = 999;
++    let sum = 1;
+*** End Patch";
+        let err = apply_patch(&ws.0, bad_patch).unwrap_err();
+        assert!(
+            err.contains("hunk 1") && err.contains("Closest region:") && err.contains("items.iter().sum()"),
+            "{err}"
+        );
     }
 }

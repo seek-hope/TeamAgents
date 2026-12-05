@@ -111,19 +111,44 @@ fn valid_wb_key(key: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
-fn wb_row_json(r: &Row<'_>) -> rusqlite::Result<Value> {
+fn wb_metadata(r: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "key": r.get::<_, String>(0)?,
         "kind": r.get::<_, String>(1)?,
-        "content": r.get::<_, String>(2)?,
         "author_task": r.get::<_, Option<String>>(3)?,
         "author_agent": r.get::<_, String>(4)?,
         "round": r.get::<_, i64>(5)?,
         "version": r.get::<_, i64>(6)?,
         "seq": r.get::<_, i64>(7)?,
         "status": r.get::<_, String>(8)?,
-        "updated_at": r.get::<_, i64>(9)?
+        "updated_at": r.get::<_, i64>(9)?,
+        "publisher_task": r.get::<_, Option<String>>(10)?,
+        "freshness": r.get::<_, String>(11)?,
+        "outdated_streak": r.get::<_, i64>(12)?
     }))
+}
+
+fn wb_row_json(r: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut row = wb_metadata(r)?;
+    row["content"] = json!(r.get::<_, String>(2)?);
+    Ok(row)
+}
+
+pub(super) fn status_whiteboard(db: &Connection, root: &str, task: &mut Value) -> Result<()> {
+    let seq: i64 = db.query_row("SELECT wb_seq FROM tree_runs WHERE root=?1", [root], |r| r.get(0)).db()?;
+    let mut q=db.prepare("SELECT key,kind,substr(CAST(content AS BLOB),1,4097),author_task,author_agent,round,version,seq,status,updated_at,publisher_task,freshness,outdated_streak FROM whiteboard_entries WHERE root=?1 ORDER BY seq DESC LIMIT ?2").db()?;
+    let rows = q
+        .query_map(params![root, super::STATUS_EVIDENCE_LIMIT + 1], |r| {
+            let mut row = wb_metadata(r)?;
+            super::project_text(&mut row, r, 2, "content", 4096)?;
+            Ok(row)
+        })
+        .db()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .db()?;
+    task["whiteboard_seq"] = json!(seq);
+    super::status_list(task, "whiteboard", rows);
+    Ok(())
 }
 
 pub(super) fn whiteboard_entries(
@@ -137,7 +162,7 @@ pub(super) fn whiteboard_entries(
     let min_seq = since_seq.unwrap_or(-1);
     let mut q = db
         .prepare(
-            "SELECT key,kind,content,author_task,author_agent,round,version,seq,status,updated_at
+            "SELECT key,kind,content,author_task,author_agent,round,version,seq,status,updated_at,publisher_task,freshness,outdated_streak
              FROM whiteboard_entries WHERE root=?1 AND seq>?2 ORDER BY seq",
         )
         .db()?;
@@ -189,7 +214,11 @@ pub(super) fn whiteboard_digest(db: &Connection, root: &str, seen_seq: i64) -> R
             first_line.to_owned()
         };
         let marker = if seq > seen_seq { "*" } else { " " };
-        let line = format!("{marker} [{kind}] {key} (v{ver}, seq {seq}, @{agent}, {status}): {truncated_preview}\n");
+        let freshness = e["freshness"].as_str().unwrap_or("up-to-date");
+        let streak = e["outdated_streak"].as_i64().unwrap_or(0);
+        let line = format!(
+            "{marker} [{kind}] {key} (v{ver}, seq {seq}, @{agent}, {status}, {freshness}, outdated_streak {streak}): {truncated_preview}\n"
+        );
         if out.len() + line.len() + 80 > DIGEST_MAX_BYTES {
             out.push_str(&format!("... ({} more entries; call wb_read for full details)\n", entries.len() - idx));
             break;
@@ -199,7 +228,50 @@ pub(super) fn whiteboard_digest(db: &Connection, root: &str, seen_seq: i64) -> R
     Ok(Some((wb_seq, out)))
 }
 
+const WB_WAKE_MAX_BYTES: usize = 64 * 1024;
+const WB_WAKE_ENTRY_CONTENT_BYTES: usize = 8 * 1024;
+
+fn bound_wb_entries(entries: &[Value]) -> (Vec<Value>, usize) {
+    let mut bounded = Vec::new();
+    let mut total_bytes = 2usize;
+    let mut omitted = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let mut item = entry.clone();
+        if let Some(content) = item.get("content").and_then(Value::as_str) {
+            if content.len() > WB_WAKE_ENTRY_CONTENT_BYTES {
+                let end = content.floor_char_boundary(WB_WAKE_ENTRY_CONTENT_BYTES);
+                item["content"] =
+                    json!(format!("{} [truncated; call wb_read(key=...) for full content]", &content[..end]));
+                item["content_truncated"] = json!(true);
+            }
+        }
+        let item_bytes = item.to_string().len() + usize::from(!bounded.is_empty());
+        if total_bytes + item_bytes > WB_WAKE_MAX_BYTES {
+            omitted = entries.len() - idx;
+            break;
+        }
+        total_bytes += item_bytes;
+        bounded.push(item);
+    }
+    (bounded, omitted)
+}
+
+fn deleted_keys_from_review(receipt: &Value) -> Vec<String> {
+    receipt
+        .pointer("/review/receipts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("result").and_then(Value::as_str) == Some("deleted"))
+        .filter_map(|r| r.get("key").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
 pub(super) fn wake_wb_waiters(db: &Connection, root: &str) -> Result<()> {
+    wake_wb_waiters_with(db, root, &[])
+}
+
+pub(super) fn wake_wb_waiters_with(db: &Connection, root: &str, deleted_keys: &[String]) -> Result<()> {
     let info: Option<(String, i64, i64)> = db
         .query_row("SELECT phase,round,wb_seq FROM tree_runs WHERE root=?1", [root], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -212,6 +284,7 @@ pub(super) fn wake_wb_waiters(db: &Connection, root: &str) -> Result<()> {
     if phase != "work" {
         return Ok(());
     }
+    super::board_mentions::wake_waiters(db, root, round)?;
     let waiters: Vec<(String, Option<String>, i64)> = {
         let mut q = db
             .prepare(
@@ -242,9 +315,22 @@ pub(super) fn wake_wb_waiters(db: &Connection, root: &str) -> Result<()> {
             })
             .cloned()
             .collect();
-        if !matching.is_empty() || wait_key.is_none() {
+        let matching_deleted: Vec<String> = deleted_keys
+            .iter()
+            .filter(|dk| wait_key.as_deref().is_none_or(|k| dk.as_str() == k || dk.starts_with(k)))
+            .cloned()
+            .collect();
+        if !matching.is_empty() || !matching_deleted.is_empty() || wait_key.is_none() {
             db.execute("UPDATE tasks SET wb_wait_key=NULL,wb_wait_seq=NULL WHERE id=?1", [task_id]).db()?;
-            queue(db, task_id, json!({"whiteboard":true,"woke":"updated","seq":wb_seq,"entries":matching}))?;
+            let (bounded, omitted) = bound_wb_entries(&matching);
+            let mut payload = json!({"whiteboard":true,"woke":"updated","seq":wb_seq,"entries":bounded});
+            if omitted > 0 {
+                payload["omitted_entries"] = json!(omitted);
+            }
+            if !matching_deleted.is_empty() {
+                payload["deleted_keys"] = json!(matching_deleted);
+            }
+            queue(db, task_id, payload)?;
             woke_any = true;
         }
     }
@@ -261,13 +347,17 @@ pub(super) fn wake_wb_waiters(db: &Connection, root: &str) -> Result<()> {
         )
         .db()?;
     if other_active == 0 {
+        let (bounded, omitted) = bound_wb_entries(&all_entries);
         for (task_id, _, _) in waiters {
             db.execute("UPDATE tasks SET wb_wait_key=NULL,wb_wait_seq=NULL WHERE id=?1", [&task_id]).db()?;
-            queue(
-                db,
-                &task_id,
-                json!({"whiteboard":true,"woke":"no_other_writers","seq":wb_seq,"entries":all_entries}),
-            )?;
+            let mut payload = json!({"whiteboard":true,"woke":"no_other_writers","seq":wb_seq,"entries":bounded});
+            if omitted > 0 {
+                payload["omitted_entries"] = json!(omitted);
+            }
+            if !deleted_keys.is_empty() {
+                payload["deleted_keys"] = json!(deleted_keys);
+            }
+            queue(db, &task_id, payload)?;
         }
     }
     Ok(())
@@ -309,7 +399,7 @@ pub(super) fn wb_write_entry(
             if expected != current_version {
                 let current_entry = db
                     .query_row(
-                        "SELECT key,kind,content,author_task,author_agent,round,version,seq,status,updated_at
+                        "SELECT key,kind,content,author_task,author_agent,round,version,seq,status,updated_at,publisher_task,freshness,outdated_streak
                          FROM whiteboard_entries WHERE root=?1 AND key=?2",
                         params![root, key],
                         wb_row_json,
@@ -334,36 +424,30 @@ pub(super) fn wb_write_entry(
         .query_row("UPDATE tree_runs SET wb_seq=wb_seq+1 WHERE root=?1 RETURNING wb_seq", [root], |r| r.get(0))
         .db()?;
     match mode {
-        "set" => {
-            let text = nonempty(content.ok_or("wb_write set requires content")?, "whiteboard content")?;
-            let eff_kind = kind.unwrap_or_else(|| existing.as_ref().map_or("note", |e| e.0.as_str()));
-            db.execute(
-                "INSERT INTO whiteboard_entries(root,key,kind,content,author_task,author_agent,round,version,seq,status,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,'active',?9)
-                 ON CONFLICT(root,key) DO UPDATE SET
-                     kind=excluded.kind, content=excluded.content, author_task=excluded.author_task,
-                     author_agent=excluded.author_agent, round=excluded.round,
-                     version=whiteboard_entries.version+1, seq=excluded.seq, status='active', updated_at=excluded.updated_at",
-                params![root, key, eff_kind, text, author_task, author_agent, round, seq, now],
-            )
-            .db()?;
-        }
-        "append" => {
-            let text = nonempty(content.ok_or("wb_write append requires content")?, "whiteboard content")?;
-            let addition = format!("[@{author_agent} · r{round}]\n{text}");
-            let merged = match &existing {
-                Some((_, prev, _)) if !prev.is_empty() => format!("{prev}\n\n{addition}"),
-                _ => addition,
+        "set" | "append" => {
+            let append = mode == "append";
+            let text =
+                nonempty(content.ok_or_else(|| format!("wb_write {mode} requires content"))?, "whiteboard content")?;
+            let publication = if append {
+                let addition = format!("[@{author_agent} · r{round}]\n{text}");
+                match &existing {
+                    Some((_, prev, _)) if !prev.is_empty() => format!("{prev}\n\n{addition}"),
+                    _ => addition,
+                }
+            } else {
+                text.to_owned()
             };
             let eff_kind = kind.unwrap_or_else(|| existing.as_ref().map_or("note", |e| e.0.as_str()));
             db.execute(
-                "INSERT INTO whiteboard_entries(root,key,kind,content,author_task,author_agent,round,version,seq,status,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,'active',?9)
+                "INSERT INTO whiteboard_entries(root,key,kind,content,author_task,author_agent,round,version,seq,status,updated_at,publisher_task)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,'active',?9,?5)
                  ON CONFLICT(root,key) DO UPDATE SET
                      kind=excluded.kind, content=excluded.content, author_task=excluded.author_task,
                      author_agent=excluded.author_agent, round=excluded.round,
+                     publisher_task=CASE WHEN ?10 THEN whiteboard_entries.publisher_task ELSE excluded.publisher_task END,
+                     freshness='up-to-date', outdated_visit=NULL,
                      version=whiteboard_entries.version+1, seq=excluded.seq, status='active', updated_at=excluded.updated_at",
-                params![root, key, eff_kind, merged, author_task, author_agent, round, seq, now],
+                params![root, key, eff_kind, publication, author_task, author_agent, round, seq, now, append],
             )
             .db()?;
         }
@@ -371,13 +455,17 @@ pub(super) fn wb_write_entry(
             let Some((_, prev, _)) = existing else {
                 return Err(format!("unknown whiteboard key: {key}"));
             };
-            let updated = match content.map(str::trim).filter(|s| !s.is_empty()) {
+            let note = content.map(str::trim).filter(|s| !s.is_empty());
+            let updated = match note {
                 Some(note) => format!("{prev}\n\n[resolved by @{author_agent} · r{round}]\n{note}"),
                 None => prev,
             };
             db.execute(
-                "UPDATE whiteboard_entries SET status='resolved',content=?3,version=version+1,seq=?4,updated_at=?5 WHERE root=?1 AND key=?2",
-                params![root, key, updated, seq, now],
+                "UPDATE whiteboard_entries SET status='resolved',content=?3,version=version+1,seq=?4,updated_at=?5,
+                     freshness=CASE WHEN ?6 THEN 'up-to-date' ELSE freshness END,
+                     outdated_visit=CASE WHEN ?6 THEN NULL ELSE outdated_visit END
+                 WHERE root=?1 AND key=?2",
+                params![root, key, updated, seq, now, note.is_some()],
             )
             .db()?;
         }
@@ -394,15 +482,17 @@ pub(super) fn wb_write_entry(
     }
     let saved = db
         .query_row(
-            "SELECT key,kind,content,author_task,author_agent,round,version,seq,status,updated_at
+            "SELECT key,kind,content,author_task,author_agent,round,version,seq,status,updated_at,publisher_task,freshness,outdated_streak
              FROM whiteboard_entries WHERE root=?1 AND key=?2",
             params![root, key],
             wb_row_json,
         )
         .optional()
         .db()?;
-    wake_wb_waiters(db, root)?;
-    Ok(json!({"whiteboard":true,"op":"wb_write","ok":true,"mode":mode,"key":key,"seq":seq,"entry":saved}))
+    let version = saved.as_ref().map_or(current_version, |e| e["version"].as_i64().unwrap());
+    Ok(
+        json!({"whiteboard":true,"op":"wb_write","ok":true,"mode":mode,"key":key,"seq":seq,"version":version,"entry":saved}),
+    )
 }
 
 pub(super) fn work_root(db: &Connection, task: &str) -> Result<Option<String>> {
@@ -525,10 +615,27 @@ pub(super) fn apply(db: &Connection, root: &str, task: &str, action: &Value, met
             let key = action.get("key").and_then(Value::as_str);
             let prefix = action.get("prefix").and_then(Value::as_str);
             let since_seq = action.get("since_seq").and_then(Value::as_i64);
-            let (seq, entries) = whiteboard_entries(db, root, key, prefix, since_seq)?;
+            let mut receipt = json!({"whiteboard":true,"op":"wb_read"});
+            super::board_review::visit(db, root, task, round, action, &mut receipt)?;
+            let review_only =
+                action.get("review_visit").is_some() && key.is_none() && prefix.is_none() && since_seq.is_none();
+            let seq: i64 = if review_only {
+                // Submitting a page of judgments needs its receipt, not a second copy of the entire board.
+                db.query_row("SELECT wb_seq FROM tree_runs WHERE root=?1", [root], |r| r.get(0)).db()?
+            } else {
+                let (seq, entries) = whiteboard_entries(db, root, key, prefix, since_seq)?;
+                receipt["entries"] = json!(entries);
+                receipt["recipients"] = super::board_mentions::recipients(db, root, round, Some(task))?;
+                seq
+            };
+            let deleted = deleted_keys_from_review(&receipt);
+            if seq != wb_seq || !deleted.is_empty() {
+                wake_wb_waiters_with(db, root, &deleted)?;
+            }
+            receipt["seq"] = json!(seq);
             node_message_with_meta(db, task, "assistant", &action.to_string(), meta)?;
             db.execute("UPDATE tasks SET wb_seen_seq=?2 WHERE id=?1", params![task, seq]).db()?;
-            return queue(db, task, json!({"whiteboard":true,"op":"wb_read","seq":seq,"entries":entries}));
+            return queue(db, task, receipt);
         }
         "wb_write" => {
             let key = field(action, "key")?;
@@ -538,8 +645,27 @@ pub(super) fn apply(db: &Connection, root: &str, task: &str, action: &Value, met
             let expected_version = action.get("expected_version").and_then(Value::as_i64);
             let author_agent: String =
                 db.query_row("SELECT agent FROM tasks WHERE id=?1", [task], |r| r.get(0)).db()?;
-            let receipt =
+            let mut receipt =
                 wb_write_entry(db, root, round, Some(task), &author_agent, key, mode, kind, content, expected_version)?;
+            if receipt["ok"] == true {
+                super::board_mentions::publish(
+                    db,
+                    root,
+                    round,
+                    Some(task),
+                    &author_agent,
+                    &action["mentions"],
+                    &mut receipt,
+                )?;
+                super::board_review::visit(db, root, task, round, action, &mut receipt)?;
+                let mut deleted = deleted_keys_from_review(&receipt);
+                if mode == "delete" {
+                    if let Some(dk) = receipt["key"].as_str().filter(|k| !deleted.iter().any(|x| x == k)) {
+                        deleted.push(dk.to_owned());
+                    }
+                }
+                wake_wb_waiters_with(db, root, &deleted)?;
+            }
             node_message_with_meta(db, task, "assistant", &action.to_string(), meta)?;
             return queue(db, task, receipt);
         }
@@ -582,6 +708,52 @@ pub(super) fn apply(db: &Connection, root: &str, task: &str, action: &Value, met
         }
         "finish" => {
             let text = nonempty(field(action, "text")?, "stage text")?;
+            let last_check: Option<(String, bool)> = db
+                .query_row(
+                    "SELECT id, coalesce(ok, 0) FROM operations
+                     WHERE task=?1 AND round=?2 AND state='done' AND json_extract(action,'$.op') IN ('shell','run_skill_script')
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![task, round],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .db()?;
+            if let Some((failed_op_id, false)) = last_check {
+                let already_bounced = {
+                    let mut q = db
+                        .prepare("SELECT content FROM node_messages WHERE task=?1 AND role='user' ORDER BY rowid DESC LIMIT 16")
+                        .db()?;
+                    let mut rows = q.query([task]).db()?;
+                    let mut hit = false;
+                    while let Some(row) = rows.next().db()? {
+                        let content: String = row.get(0).db()?;
+                        if let Ok(v) = serde_json::from_str::<Value>(&content) {
+                            if v.get("pre_completion_check").and_then(Value::as_bool) == Some(true)
+                                && v.get("failed_op_id").and_then(Value::as_str) == Some(failed_op_id.as_str())
+                            {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    hit
+                };
+                if !already_bounced {
+                    node_message_with_meta(db, task, "assistant", &action.to_string(), meta)?;
+                    return queue(
+                        db,
+                        task,
+                        json!({
+                            "task": task,
+                            "tool": "finish",
+                            "ok": false,
+                            "pre_completion_check": true,
+                            "failed_op_id": failed_op_id,
+                            "result": "Pre-completion verification check: your most recent shell/script command failed and no subsequent check has passed. Fix the issue and re-run verification, or call finish again with the exact remaining blockers if the failure cannot be resolved."
+                        }),
+                    );
+                }
+            }
             db.execute("UPDATE tasks SET status='done',result=?2 WHERE id=?1", params![task, text]).db()?;
         }
         other => return Err(format!("action {other} unavailable for this tree stage")),
@@ -622,7 +794,7 @@ impl Store {
                 .query_row(
                     "SELECT CASE WHEN EXISTS(SELECT 1 FROM tree_runs WHERE reporter=?1) THEN
                 NOT EXISTS(SELECT 1 FROM tree_runs WHERE reporter=?1 AND phase='reporting') ELSE
-                EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status IN ('cancelled','failed','unknown')) OR
+                NOT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status NOT IN ('cancelled','failed','unknown')) OR
                 EXISTS(SELECT 1 FROM operations WHERE task=?1 AND reserved=1 AND state='unknown') END",
                     [task],
                     |r| r.get::<_, bool>(0),
@@ -640,14 +812,22 @@ impl Store {
 pub(super) struct Outputs {
     pub nodes: Value,
     pub leaves: Value,
-    truncated: bool,
+    pub(super) truncated: bool,
 }
 
-pub(super) fn outputs(db: &Connection, root: &str) -> Result<Outputs> {
+fn outputs(db: &Connection, root: &str) -> Result<Outputs> {
+    project_outputs(db, root, false)
+}
+
+pub(super) fn status_outputs(db: &Connection, root: &str) -> Result<Outputs> {
+    project_outputs(db, root, true)
+}
+
+fn project_outputs(db: &Connection, root: &str, status_only: bool) -> Result<Outputs> {
     let round: i64 = db.query_row("SELECT round FROM tree_runs WHERE root=?1", [root], |r| r.get(0)).db()?;
     let (count, bytes): (u32, i64) = db
         .query_row(
-            "SELECT count(*),coalesce(sum(length(CAST(t.result AS BLOB))),0)
+            "SELECT count(*),coalesce(sum(octet_length(t.result)),0)
         FROM tasks t JOIN tree_runs g ON g.root=t.root WHERE t.root=?1 AND t.round=?2 AND t.status='done'
         AND (t.kind IS NULL OR t.id=COALESCE(g.active_root,g.root))
         AND NOT EXISTS(SELECT 1 FROM tasks c WHERE c.parent=t.id AND c.round=?2)",
@@ -660,21 +840,33 @@ pub(super) fn outputs(db: &Connection, root: &str) -> Result<Outputs> {
     } else {
         PUBLIC_OUTPUT_BYTES / count.max(1) as usize
     };
+    let per_leaf = if status_only { per_leaf.min(4096) } else { per_leaf };
     let mut q = db
         .prepare(
             "SELECT t.id,t.parent,t.agent,
         CASE WHEN t.id=COALESCE(g.active_root,g.root) AND g.question IS NOT NULL THEN 'input' ELSE t.status END,
         CASE WHEN t.kind='summarizer' THEN 'summarizer' WHEN t.id=g.root THEN 'root' WHEN a.internal THEN 'repair' ELSE 'node' END,
-        t.round=?2 AND (t.kind IS NULL OR t.id=COALESCE(g.active_root,g.root)) AND NOT EXISTS(SELECT 1 FROM tasks c WHERE c.parent=t.id AND c.round=?2), t.result
+        t.round=?2 AND (t.kind IS NULL OR t.id=COALESCE(g.active_root,g.root)) AND NOT EXISTS(SELECT 1 FROM tasks c WHERE c.parent=t.id AND c.round=?2), substr(CAST(t.result AS BLOB),1,?3)
         FROM tasks t JOIN tree_runs g ON g.root=t.root JOIN agents a ON a.name=t.agent
-        WHERE t.root=?1 ORDER BY t.rowid",
+        WHERE t.root=?1 ORDER BY t.rowid LIMIT ?4",
         )
         .db()?;
-    let mut rows = q.query(params![root, round]).db()?;
+    let mut rows = q
+        .query(params![
+            root,
+            round,
+            per_leaf as i64 + 1,
+            if status_only { super::STATUS_EVIDENCE_LIMIT + 1 } else { -1 }
+        ])
+        .db()?;
     let mut nodes = Vec::new();
     let mut leaves = Vec::new();
     let mut truncated = false;
     while let Some(row) = rows.next().db()? {
+        if status_only && nodes.len() as i64 == super::STATUS_EVIDENCE_LIMIT {
+            truncated = true;
+            break;
+        }
         let task: String = row.get(0).db()?;
         let parent: Option<String> = row.get(1).db()?;
         let agent: String = row.get(2).db()?;
@@ -683,9 +875,9 @@ pub(super) fn outputs(db: &Connection, root: &str) -> Result<Outputs> {
         nodes.push(json!({"task":task,"parent":parent,"agent":agent,"kind":kind,"status":status}));
         if row.get::<_, bool>(5).db()? {
             let result = if status == "done" {
-                let mut text: String = row.get(6).db()?;
-                if text.len() > per_leaf {
-                    text.truncate(text.floor_char_boundary(per_leaf));
+                let raw: Vec<u8> = row.get(6).db()?;
+                let mut text = super::utf8_prefix(&raw[..per_leaf.min(raw.len())]).to_owned();
+                if raw.len() > per_leaf {
                     text.push_str(" [truncated in root summary]");
                     truncated = true;
                 }
@@ -875,6 +1067,62 @@ pub(super) fn finish_check(db: &Connection, root: &str, ok: bool, diagnostics: &
     let command: String =
         db.query_row("SELECT check_command FROM tasks WHERE id=?1", [&active_root], |r| r.get(0)).db()?;
     context["command"] = json!(command);
+    // Attach bounded public leaf results and compact tails of earlier check failures (never private history).
+    if let Ok(pub_out) = outputs(db, root) {
+        if let Some(leaves) = pub_out.leaves.as_array() {
+            const PRIOR_LEAF_REPAIR_BYTES: usize = 32 * 1024;
+            let mut kept = Vec::new();
+            let mut total = 2usize;
+            for leaf in leaves {
+                let mut item = leaf.clone();
+                if let Some(res) = item.get("result").and_then(Value::as_str) {
+                    if res.len() > 8 * 1024 {
+                        let end = res.floor_char_boundary(8 * 1024);
+                        item["result"] = json!(format!("{} [truncated]", &res[..end]));
+                    }
+                }
+                let item_len = item.to_string().len() + usize::from(!kept.is_empty());
+                if total + item_len > PRIOR_LEAF_REPAIR_BYTES {
+                    break;
+                }
+                total += item_len;
+                kept.push(item);
+            }
+            if !kept.is_empty() {
+                context["prior_leaf_results"] = Value::Array(kept);
+            }
+        }
+    }
+    if attempt > 1 {
+        let prev_results: Vec<String> = {
+            let mut q = db
+                .prepare(
+                    "SELECT coalesce(result,'') FROM operations
+                     WHERE task=?1 AND round=?2 AND state='done' AND json_extract(action,'$.op')='verify'
+                     ORDER BY rowid",
+                )
+                .db()?;
+            let rows = q.query_map(params![active_root, round], |r| r.get::<_, String>(0)).db()?;
+            rows.collect::<rusqlite::Result<_>>().db()?
+        };
+        if prev_results.len() > 1 {
+            const PRIOR_ATTEMPTS_BYTES: usize = 4096;
+            let mut prior = Vec::new();
+            let mut total = 0usize;
+            for (idx, res) in prev_results[..prev_results.len() - 1].iter().enumerate() {
+                let start = res.ceil_char_boundary(res.len().saturating_sub(512));
+                let snippet = res[start..].to_owned();
+                total += snippet.len() + 24;
+                if total > PRIOR_ATTEMPTS_BYTES {
+                    break;
+                }
+                prior.push(json!({"attempt": idx + 1, "tail": snippet}));
+            }
+            if !prior.is_empty() {
+                context["prior_attempts"] = Value::Array(prior);
+            }
+        }
+    }
     insert_child(
         db,
         root,

@@ -4,11 +4,12 @@ use crate::{
     model::{self, CustomProviderSpec, ProviderInfo, ToolChoiceMode, WireProtocol},
     protocol::{
         field, is_terminal_str, outcome_label, preview, sanitize_terminal, Client, ProviderSummary, QuestionTracker,
+        WhiteboardEntry, WhiteboardWrite,
     },
-    sandbox::SandboxMode,
     Result,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -20,20 +21,24 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_millis(500);
 const HELP: &str = "TeamAgents — persistent agent sessions
 
-  teamagents [chat] [--review] [--staged|--sandbox MODE] [--plain] Submit prompts and receive reports (TUI on TTY)
-  teamagents tui [--review] [--staged|--sandbox MODE]   Launch the interactive terminal interface
+  teamagents [chat] [--review] [--plain]     Submit prompts and receive reports (TUI on TTY)
+  teamagents tui [--review]                  Launch the interactive terminal interface
   teamagents exec [OPTIONS] TEXT         Submit a task (use - or pipe stdin for text)
-  teamagents review [--uncommitted|--base REF|--commit SHA] [TEXT]  Run a read-only code review
+  teamagents review [--uncommitted|--base REF|--commit SHA] [TEXT]  Run a code review
   teamagents continue TASK_ID [OPTIONS] TEXT  Continue a settled leaf or summarizer as the next subtree
   teamagents resume [TASK_ID [TEXT]]     Resume the latest or named settled session
   teamagents steer TASK_ID TEXT          Send mid-turn guidance to an active session tree
   teamagents compact TASK_ID             Compact conversation history for a settled or idle node
   teamagents diff [--base REF|--commit SHA]  Show workspace git status and unified diff
-  teamagents skills                      List discovered local SKILL.md skills
-  teamagents mcp [list|add|remove|tools] Manage MCP servers in mcp.json (env-var refs only)
-  teamagents whiteboard ROOT_ID [set|append|resolve|delete KEY [TEXT]]  Inspect or update a tree whiteboard
+  teamagents skills                      List local skills (use $name in a prompt to select one explicitly)
+  teamagents mcp list|get NAME|add NAME|remove NAME|enable NAME|disable NAME
+  teamagents mcp tools [NAME]|resources NAME|templates NAME|read NAME URI
+  teamagents mcp import-codex PATH        Import [mcp_servers] from an explicitly trusted TOML file
+  teamagents mcp login NAME|logout NAME  Manage OAuth for a Streamable HTTP MCP server
+  teamagents wb ROOT_ID [set|append|resolve|delete KEY [TEXT] [--mention @name]...]  Inspect or update a whiteboard
   teamagents members | tasks             List session members or tasks
   teamagents status TASK_ID              Inspect progress, result and pending action
+  teamagents evidence TASK_ID [CURSOR]   Page full operation action and result evidence
   teamagents answer ROOT_ID TEXT          Answer a root clarification and resume work
   teamagents cancel TASK_ID              Request cancellation
   teamagents delete ROOT_ID              Delete a settled or idle session tree
@@ -52,12 +57,11 @@ Options may appear before or after the command. Use -- before literal arguments.
   --plain              Use the line-oriented chat REPL even on a terminal (chat)
   --detach             Return the submission receipt without waiting (exec, continue, and review)
   --timeout SECONDS    Limit the wait after submission (exec, continue, and review wait indefinitely)
-  --review             Require approval for each shell command and edit requested by
-                       the model on this round or its children (exec, continue, review, chat, and tui)
-  --sandbox MODE       Sandbox mode: direct (default), staged, or read-only
-  --staged             Shorthand for --sandbox staged (copy-on-exit workspace staging)
+  --review             Require per-operation approval for shell commands, edits, skill scripts and MCP tool calls
+                       requested by the model on this round or its children (exec, continue, review, chat, and tui)
   --check COMMAND      Run this exact trusted command at proposed completion (exec and continue).
                        A failure returns diagnostics for repair, up to 10 check attempts.
+  --mention @name      Notify a recipient on a whiteboard write (wb or whiteboard). Repeat or use @all.
 
 Review / diff / MCP options:
   --uncommitted        Review uncommitted workspace changes (default for `review`)
@@ -66,8 +70,17 @@ Review / diff / MCP options:
   --command CMD        Stdio MCP server executable (for `mcp add NAME`)
   --arg VALUE          Repeatable stdio MCP server argument (for `mcp add NAME`)
   --env ENV_VAR        Repeatable host env-var name to forward to stdio MCP server (for `mcp add NAME`)
+  --cwd PATH           Working directory for the stdio server
   --url URL            Streamable HTTP MCP endpoint URL (for `mcp add NAME`)
   --bearer-token-env VAR  Env var holding bearer token for HTTP MCP server (for `mcp add NAME`)
+  --header-env HEADER=VAR  Read an HTTP header from this environment variable (repeatable)
+  --oauth-client-id ID Public OAuth client ID (login can also register a client dynamically)
+  --disabled           Save this MCP server disabled (enable later with mcp enable NAME)
+  --required           Fail discovery when this enabled server is unavailable
+  --allow-tool NAME    Allow only named tools (repeatable)
+  --deny-tool NAME     Block named tools (repeatable, takes precedence over allow)
+  --startup-timeout-sec SECONDS   Initialization timeout (default 30 seconds)
+  --tool-timeout-sec SECONDS      Request timeout (default 30 seconds)
 
 Provider options (with `provider add NAME`):
   --wire WIRE          Protocol wire: responses, chat_completions (or api), or anthropic
@@ -80,23 +93,25 @@ Provider options (with `provider add NAME`):
   --replay-reasoning   Replay reasoning_content on Chat Completions tool turns
   --default            Also make this provider the configured default
 
-By default, agents work unattended in a direct workspace-write bwrap sandbox (protecting .git/admin dirs
-and credential stores) with network access; pass --sandbox staged for isolated staging or --sandbox
-read-only for analysis. Leaves coordinate via the Collaborative Whiteboard (whiteboard ROOT_ID / TUI 5 Board).
-Leaving or timing out keeps work running. Use status or resume to reconnect and tasks to inspect approvals.
-When a root needs clarification, exec prints its question and exits. Use `teamagents provider` to register
-endpoints and `/model provider NAME` in chat/TUI to switch providers live without restarting.";
+By default, agents work unattended directly in the local host environment (with the workspace as working
+directory); pass --review for per-operation approval. Leaves coordinate via the Collaborative Whiteboard
+(whiteboard ROOT_ID / TUI 5 Board). Leaving or timing out keeps work running. Use status or resume to
+reconnect and tasks to inspect approvals. When a root needs clarification, exec prints its question and exits.
+Use `teamagents provider` to register endpoints and `/model provider NAME` in chat/TUI to switch providers live
+without restarting.";
 
 const CHAT_HELP: &str = "Opening chat starts a fresh session. In a settled session, plain input continues
 the sole leaf or summarizer node as the next subtree root (or steers an active session in TUI).
 /new [TEXT]   /plan TEXT   /review code [REF]   /to NAME   /members   /tasks   /status TASK_ID
 /cancel TASK_ID   /steer TEXT   /compact   /diff [REF]   /skills   /mcp
-/wb [KEY TEXT|append KEY TEXT|resolve KEY|delete KEY]   /sandbox [direct|staged|read-only]   /staged [on|off]
+/wb [[set|append|resolve|delete] KEY [TEXT] [--mention @name]...]
 /answer ROOT_ID TEXT   /approve APPROVAL_ID   /deny APPROVAL_ID   /help   /quit
 /model shows the selection for new roots. /model list queries visible provider models.
 /model MODEL [EFFORT]   /model effort EFFORT   /model default
 /model providers   /model provider NAME [MODEL [EFFORT]]
-/provider [list|show NAME|use NAME|add NAME ...|remove NAME|default [NAME|auto]]";
+/provider [list|show NAME|use NAME|add NAME ...|remove NAME|default [NAME|auto]]
+/mcp [list|get NAME|add NAME ...|enable NAME|disable NAME|remove NAME|tools [NAME]]
+/mcp resources NAME|templates NAME|read NAME URI|import-codex PATH|login NAME|logout NAME";
 
 struct GlobalOptions {
     session: Option<PathBuf>,
@@ -131,15 +146,20 @@ enum ReviewTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum McpAction {
     List,
-    Add { name: String, spec: McpServerSpec },
+    Get(String),
+    Add { name: String, spec: Box<McpServerSpec> },
     Remove(String),
+    Enable { name: String, enabled: bool },
     Tools(Option<String>),
+    Import(PathBuf),
+    OAuth { name: String, login: bool },
+    Resources { server: String, templates: bool },
+    Read { server: String, uri: String },
 }
 
 struct ExecOptions {
     agent: String,
     review: bool,
-    sandbox: SandboxMode,
     check: Option<String>,
     detach: bool,
     timeout: Option<Duration>,
@@ -153,8 +173,8 @@ enum Command {
     Auth(AuthAction),
     Provider(ProviderAction),
     Daemon,
-    Chat { agent: String, review: bool, sandbox: SandboxMode, plain: bool },
-    Tui { agent: String, review: bool, sandbox: SandboxMode },
+    Chat { agent: String, review: bool, plain: bool },
+    Tui { agent: String, review: bool },
     Exec(ExecOptions),
     Continue { id: String, opt: ExecOptions },
     Review { target: ReviewTarget, opt: ExecOptions },
@@ -164,10 +184,11 @@ enum Command {
     Diff { base: Option<String>, commit: Option<String> },
     Skills,
     Mcp(McpAction),
-    Whiteboard { id: String, write: Option<(String, String, Option<String>, Option<String>)> },
+    Whiteboard { id: String, write: Option<WhiteboardWrite> },
     Members,
     Tasks,
     Status { id: String },
+    Evidence { id: String, cursor: Option<String> },
     Answer { root_id: String, text: String },
     Cancel { id: String },
     Delete { id: String },
@@ -190,6 +211,140 @@ fn parse_wb_kind_key(raw: &str) -> (Option<String>, String) {
     (None, raw.to_owned())
 }
 
+fn wb_mention(target: &str) -> Result<String> {
+    if target.strip_prefix('@').is_none_or(|name| name.is_empty() || name.starts_with('@'))
+        || target.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("--mention requires @name or @all".into());
+    }
+    Ok(target.to_owned())
+}
+
+fn wb_write_args(mode: &str, raw_key: &str, content: Option<String>, mentions: Vec<String>) -> Result<WhiteboardWrite> {
+    if raw_key.trim().is_empty() {
+        return Err(format!("whiteboard {mode} requires KEY"));
+    }
+    if matches!(mode, "set" | "append") && content.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(format!("whiteboard {mode} requires TEXT"));
+    }
+    let (kind, key) = parse_wb_kind_key(raw_key);
+    Ok(WhiteboardWrite { key, mode: mode.to_owned(), kind, content, expected_version: None, mentions })
+}
+
+/// Slash input is free-form text. Preserve spacing in the note when splitting off the options.
+pub(crate) fn parse_wb_slash(args: &str) -> Result<WhiteboardWrite> {
+    fn word(s: &str) -> (&str, &str) {
+        let (word, rest) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
+        (word, rest.trim_start())
+    }
+    let (first, rest) = word(args.trim());
+    let (mode, key, body) = match first {
+        "set" | "append" | "resolve" | "delete" | "del" => {
+            let (key, body) = word(rest);
+            (if first == "del" { "delete" } else { first }, key, body)
+        }
+        key => ("set", key, rest),
+    };
+    if key == "--mention" {
+        return Err(format!("whiteboard {mode} requires KEY before --mention"));
+    }
+    let (content, options) = if let ("--", literal) = word(body) {
+        (literal, "")
+    } else {
+        let mut options = body;
+        while !options.is_empty() {
+            let (token, next) = word(options);
+            if token == "--mention" {
+                break;
+            }
+            options = next;
+        }
+        (body[..body.len() - options.len()].trim_end(), options)
+    };
+    let mut mentions = Vec::new();
+    let mut flags = options.split_whitespace();
+    while let Some(flag) = flags.next() {
+        if flag != "--mention" {
+            return Err("place note text before the trailing --mention @name options".into());
+        }
+        mentions.push(wb_mention(flags.next().unwrap_or_default())?);
+    }
+    let content = (mode != "delete" && !content.is_empty()).then(|| content.to_owned());
+    let mut write = wb_write_args(mode, key, content, mentions)?;
+    if mode == "delete" {
+        write.kind = None;
+    }
+    Ok(write)
+}
+
+#[derive(Default, PartialEq)]
+struct McpOptions {
+    command: Option<String>,
+    args: Vec<String>,
+    env_vars: Vec<String>,
+    cwd: Option<PathBuf>,
+    url: Option<String>,
+    bearer_token_env: Option<String>,
+    env_http_headers: std::collections::BTreeMap<String, String>,
+    oauth_client_id: Option<String>,
+    settings: mcp::McpServerSettings,
+}
+
+fn mcp_action(pos: &[String], flags: McpOptions) -> Result<McpAction> {
+    let words: Vec<_> = pos.iter().map(String::as_str).collect();
+    if words.first() != Some(&"add") && flags != McpOptions::default() {
+        return Err("MCP server flags apply only to `mcp add NAME`".into());
+    }
+    Ok(match words.as_slice() {
+        [] | ["list"] => McpAction::List,
+        ["get" | "show", name] => McpAction::Get((*name).into()),
+        ["tools"] => McpAction::Tools(None),
+        ["tools", name] => McpAction::Tools(Some((*name).into())),
+        ["remove" | "rm", name] => McpAction::Remove((*name).into()),
+        [action @ ("enable" | "disable"), name] => {
+            McpAction::Enable { name: (*name).into(), enabled: *action == "enable" }
+        }
+        [action @ ("login" | "logout"), name] => McpAction::OAuth { name: (*name).into(), login: *action == "login" },
+        [action @ ("resources" | "templates"), name] => {
+            McpAction::Resources { server: (*name).into(), templates: *action == "templates" }
+        }
+        ["read", name, uri] => McpAction::Read { server: (*name).into(), uri: (*uri).into() },
+        ["import-codex" | "import", path] | ["import", "codex", path] => McpAction::Import((*path).into()),
+        ["add", name] => {
+            let McpOptions {
+                command,
+                args,
+                env_vars,
+                cwd,
+                url,
+                bearer_token_env,
+                env_http_headers,
+                oauth_client_id,
+                settings,
+            } = flags;
+            let spec = match (command, url) {
+                (Some(command), None) => {
+                    if bearer_token_env.is_some() || !env_http_headers.is_empty() || oauth_client_id.is_some() {
+                        return Err("--bearer-token-env, --header-env and --oauth-client-id require --url".into());
+                    }
+                    let cwd = cwd.map(std::path::absolute).transpose().map_err(|e| e.to_string())?;
+                    McpServerSpec::Stdio { command, args, env_vars, cwd, settings }
+                }
+                (None, Some(url)) => {
+                    if !args.is_empty() || !env_vars.is_empty() || cwd.is_some() {
+                        return Err("--arg, --env and --cwd require --command".into());
+                    }
+                    McpServerSpec::Http { url, bearer_token_env, env_http_headers, oauth_client_id, settings }
+                }
+                _ => return Err("mcp add requires exactly one of --command CMD or --url URL".into()),
+            };
+            mcp::validate_spec(name, &spec)?;
+            McpAction::Add { name: (*name).to_owned(), spec: Box::new(spec) }
+        }
+        _ => return Err("invalid MCP command (see teamagents help for subcommands and arguments)".into()),
+    })
+}
+
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
     let mut session = None;
     let mut workspace = None;
@@ -198,19 +353,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
     let mut detach = false;
     let mut timeout = None;
     let mut review = false;
-    let mut staged = false;
-    let mut sandbox_opt: Option<SandboxMode> = None;
     let mut jsonl = false;
     let mut plain = false;
     let mut check = None;
     let mut uncommitted = false;
     let mut base_ref: Option<String> = None;
     let mut commit_ref: Option<String> = None;
-    let mut mcp_command: Option<String> = None;
-    let mut mcp_args: Vec<String> = Vec::new();
-    let mut mcp_env: Vec<String> = Vec::new();
-    let mut mcp_url: Option<String> = None;
-    let mut mcp_bearer_env: Option<String> = None;
+    let mut mcp_options = McpOptions::default();
+    let mut has_mcp_flags = false;
+    let mut mentions = Vec::new();
     let mut wire: Option<String> = None;
     let mut base_url: Option<String> = None;
     let mut api_key_env: Option<String> = None;
@@ -244,15 +395,57 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
             "--workspace" => workspace = Some(value()?.into()),
             "--agent" => agent = text(value()?)?,
             "--check" => check = Some(text(value()?)?),
-            "--sandbox" => sandbox_opt = Some(SandboxMode::parse(&text(value()?)?)?),
             "--uncommitted" => uncommitted = true,
             "--base" => base_ref = Some(text(value()?)?),
             "--commit" => commit_ref = Some(text(value()?)?),
-            "--command" => mcp_command = Some(text(value()?)?),
-            "--arg" => mcp_args.push(text(value()?)?),
-            "--env" => mcp_env.push(text(value()?)?),
-            "--url" => mcp_url = Some(text(value()?)?),
-            "--bearer-token-env" => mcp_bearer_env = Some(text(value()?)?),
+            "--command"
+            | "--arg"
+            | "--env"
+            | "--cwd"
+            | "--url"
+            | "--bearer-token-env"
+            | "--header-env"
+            | "--oauth-client-id"
+            | "--disabled"
+            | "--required"
+            | "--allow-tool"
+            | "--deny-tool"
+            | "--startup-timeout-sec"
+            | "--tool-timeout-sec" => {
+                has_mcp_flags = true;
+                match word {
+                    "--command" => mcp_options.command = Some(text(value()?)?),
+                    "--arg" => mcp_options.args.push(text(value()?)?),
+                    "--env" => mcp_options.env_vars.push(text(value()?)?),
+                    "--cwd" => mcp_options.cwd = Some(value()?.into()),
+                    "--url" => mcp_options.url = Some(text(value()?)?),
+                    "--bearer-token-env" => mcp_options.bearer_token_env = Some(text(value()?)?),
+                    "--oauth-client-id" => mcp_options.oauth_client_id = Some(text(value()?)?),
+                    "--header-env" => {
+                        let pair = text(value()?)?;
+                        let (header, var) = pair.split_once('=').ok_or("--header-env requires HEADER=ENV_VAR")?;
+                        if mcp_options.env_http_headers.insert(header.into(), var.into()).is_some() {
+                            return Err("duplicate --header-env".into());
+                        }
+                    }
+                    "--disabled" => mcp_options.settings.enabled = false,
+                    "--required" => mcp_options.settings.required = true,
+                    "--allow-tool" => {
+                        mcp_options.settings.enabled_tools.get_or_insert_with(Vec::new).push(text(value()?)?)
+                    }
+                    "--deny-tool" => mcp_options.settings.disabled_tools.push(text(value()?)?),
+                    _ => {
+                        let duration =
+                            mcp::timeout_seconds(text(value()?)?.parse().map_err(|_| "invalid MCP timeout")?)?;
+                        if word == "--startup-timeout-sec" {
+                            mcp_options.settings.startup_timeout_sec = duration;
+                        } else {
+                            mcp_options.settings.tool_timeout_sec = duration;
+                        }
+                    }
+                }
+            }
+            "--mention" => mentions.push(wb_mention(&text(value()?)?)?),
             "--wire" => wire = Some(WireProtocol::parse_custom(&text(value()?)?)?.as_str().to_owned()),
             "--base-url" => base_url = Some(text(value()?)?),
             "--api-key-env" => api_key_env = Some(text(value()?)?),
@@ -281,13 +474,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
             "--json" => json = true,
             "--jsonl" => jsonl = true,
             "--review" => review = true,
-            "--staged" => staged = true,
             "--plain" => plain = true,
             "--detach" => detach = true,
             "--help" | "-h" => info = Some("help"),
             "--version" | "-V" => info = Some("version"),
             _ if word.starts_with('-') && word != "-" => {
-                return Err(format!("unknown option: {word} (use -- for literal text)"))
+                // An unsupported --key=value spelling can contain an inline credential.
+                let flag = word.split('=').next().unwrap_or(word);
+                return Err(format!("unknown option: {flag} (use -- for literal text)"));
             }
             _ if cmd_name.is_empty() => cmd_name = word.into(),
             _ => pos_args.push(word.into()),
@@ -302,8 +496,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
         cmd_name = "chat".into();
     }
 
-    if staged && sandbox_opt.is_some_and(|m| m != SandboxMode::Staged) {
-        return Err("--staged cannot be combined with a different --sandbox mode".into());
+    if !mentions.is_empty() && !matches!(cmd_name.as_str(), "wb" | "whiteboard") {
+        return Err("--mention applies only to whiteboard writes".into());
     }
     let has_provider_flags = wire.is_some()
         || base_url.is_some()
@@ -320,13 +514,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
                 .into(),
         );
     }
-    let has_mcp_flags = mcp_command.is_some()
-        || !mcp_args.is_empty()
-        || !mcp_env.is_empty()
-        || mcp_url.is_some()
-        || mcp_bearer_env.is_some();
-    if cmd_name != "mcp" && has_mcp_flags {
-        return Err("--command, --arg, --env, --url and --bearer-token-env apply only to mcp".into());
+    if has_mcp_flags && (cmd_name != "mcp" || pos_args.first().is_none_or(|s| s != "add")) {
+        return Err("MCP server options apply only to `mcp add NAME`".into());
     }
     if (uncommitted || base_ref.is_some() || commit_ref.is_some()) && !matches!(cmd_name.as_str(), "review" | "diff") {
         return Err("--uncommitted, --base and --commit apply only to review and diff".into());
@@ -345,11 +534,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
     if review && !matches!(cmd_name.as_str(), "chat" | "exec" | "continue" | "tui" | "review" | "resume") {
         return Err("--review applies only to exec, continue, review, resume, chat, and tui".into());
     }
-    if (staged || sandbox_opt.is_some())
-        && !matches!(cmd_name.as_str(), "chat" | "exec" | "continue" | "tui" | "review" | "resume")
-    {
-        return Err("--staged and --sandbox apply only to exec, continue, review, resume, chat, and tui".into());
-    }
     if cmd_name == "continue" && agent != "default" {
         return Err("--agent applies only when starting a new session".into());
     }
@@ -365,15 +549,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
     if check.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Err("--check requires a command".into());
     }
-    let sandbox = sandbox_opt.unwrap_or_else(|| {
-        if staged {
-            SandboxMode::Staged
-        } else if cmd_name == "review" {
-            SandboxMode::ReadOnly
-        } else {
-            SandboxMode::Direct
-        }
-    });
 
     let command = match cmd_name.as_str() {
         "help" => Command::Help,
@@ -462,7 +637,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
             };
             Command::Provider(action)
         }
-        "exec" => Command::Exec(ExecOptions { agent, review, sandbox, check, detach, timeout, jsonl, args: pos_args }),
+        "exec" => Command::Exec(ExecOptions { agent, review, check, detach, timeout, jsonl, args: pos_args }),
         "continue" => {
             if pos_args.len() < 2 || pos_args[0].trim().is_empty() {
                 return Err("continue requires TASK_ID and a prompt (or - for stdin)".into());
@@ -470,7 +645,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
             let mut iter = pos_args.into_iter();
             let id = iter.next().unwrap();
             let args = iter.collect();
-            Command::Continue { id, opt: ExecOptions { agent, review, sandbox, check, detach, timeout, jsonl, args } }
+            Command::Continue { id, opt: ExecOptions { agent, review, check, detach, timeout, jsonl, args } }
         }
         "review" => {
             let target = if let Some(b) = base_ref {
@@ -482,14 +657,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
             };
             Command::Review {
                 target,
-                opt: ExecOptions { agent, review, sandbox, check, detach, timeout, jsonl, args: pos_args },
+                opt: ExecOptions { agent, review, check, detach, timeout, jsonl, args: pos_args },
             }
         }
         "resume" => {
             let mut iter = pos_args.into_iter();
             let id = iter.next().filter(|s| !s.trim().is_empty());
             let args: Vec<String> = iter.collect();
-            Command::Resume { id, opt: ExecOptions { agent, review, sandbox, check, detach, timeout, jsonl, args } }
+            Command::Resume { id, opt: ExecOptions { agent, review, check, detach, timeout, jsonl, args } }
         }
         "steer" => {
             if pos_args.len() < 2 || pos_args[0].trim().is_empty() || pos_args[1..].iter().all(|s| s.trim().is_empty())
@@ -516,76 +691,18 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
             }
             Command::Skills
         }
-        "mcp" => {
-            let pos: Vec<&str> = pos_args.iter().map(String::as_str).collect();
-            let action = match pos.as_slice() {
-                [] | ["list"] => {
-                    if has_mcp_flags {
-                        return Err("MCP server flags apply only to `mcp add NAME`".into());
-                    }
-                    McpAction::List
-                }
-                ["remove" | "rm", name] if !name.trim().is_empty() => {
-                    if has_mcp_flags {
-                        return Err("MCP server flags apply only to `mcp add NAME`".into());
-                    }
-                    McpAction::Remove((*name).to_owned())
-                }
-                ["tools"] => {
-                    if has_mcp_flags {
-                        return Err("MCP server flags apply only to `mcp add NAME`".into());
-                    }
-                    McpAction::Tools(None)
-                }
-                ["tools", name] if !name.trim().is_empty() => {
-                    if has_mcp_flags {
-                        return Err("MCP server flags apply only to `mcp add NAME`".into());
-                    }
-                    McpAction::Tools(Some((*name).to_owned()))
-                }
-                ["add", name] if !name.trim().is_empty() => {
-                    let spec = match (mcp_command, mcp_url) {
-                        (Some(_), Some(_)) => return Err("mcp add accepts either --command or --url, not both".into()),
-                        (Some(command), None) => {
-                            if mcp_bearer_env.is_some() {
-                                return Err("--bearer-token-env applies only with --url".into());
-                            }
-                            McpServerSpec::Stdio { command, args: mcp_args, env_vars: mcp_env }
-                        }
-                        (None, Some(url)) => {
-                            if !mcp_args.is_empty() || !mcp_env.is_empty() {
-                                return Err("--arg and --env apply only with --command".into());
-                            }
-                            McpServerSpec::Http { url, bearer_token_env: mcp_bearer_env }
-                        }
-                        (None, None) => return Err("mcp add requires either --command CMD or --url URL".into()),
-                    };
-                    McpAction::Add { name: (*name).to_owned(), spec }
-                }
-                _ => {
-                    return Err(
-                        "use teamagents mcp [list|add NAME --command CMD|--url URL|remove NAME|tools [NAME]]".into()
-                    )
-                }
-            };
-            Command::Mcp(action)
-        }
+        "mcp" => Command::Mcp(mcp_action(&pos_args, mcp_options)?),
         "whiteboard" | "wb" => {
             let Some(id) = pos_args.first().filter(|s| !s.trim().is_empty()).cloned() else {
                 return Err("whiteboard requires ROOT_ID [set|append|resolve|delete KEY [TEXT]]".into());
             };
             let write = match pos_args.get(1).map(String::as_str) {
-                None => None,
+                None if mentions.is_empty() => None,
+                None => return Err("--mention requires a whiteboard write".into()),
                 Some(mode @ ("set" | "append" | "resolve" | "delete")) => {
-                    let Some(raw_key) = pos_args.get(2).filter(|s| !s.trim().is_empty()) else {
-                        return Err(format!("whiteboard {mode} requires KEY"));
-                    };
-                    let (kind, key) = parse_wb_kind_key(raw_key);
-                    let rest = if pos_args.len() > 3 { Some(pos_args[3..].join(" ")) } else { None };
-                    if matches!(mode, "set" | "append") && rest.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                        return Err(format!("whiteboard {mode} requires TEXT"));
-                    }
-                    Some((key, mode.to_owned(), kind, rest))
+                    let key = pos_args.get(2).map_or("", String::as_str);
+                    let content = (pos_args.len() > 3).then(|| pos_args[3..].join(" "));
+                    Some(wb_write_args(mode, key, content, mentions)?)
                 }
                 _ => return Err("whiteboard mode must be set, append, resolve, or delete".into()),
             };
@@ -597,6 +714,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
                 return Err("answer requires ROOT_ID and nonempty TEXT".into());
             }
             Command::Answer { root_id: pos_args[0].clone(), text: pos_args[1..].join(" ") }
+        }
+        "evidence" => {
+            if pos_args.is_empty()
+                || pos_args.len() > 2
+                || pos_args[0].trim().is_empty()
+                || pos_args.get(1).is_some_and(|cursor| cursor.trim().is_empty())
+            {
+                return Err("evidence requires TASK_ID [CURSOR]".into());
+            }
+            Command::Evidence { id: pos_args[0].clone(), cursor: pos_args.get(1).cloned() }
         }
         "cancel" | "delete" | "status" | "approve" | "deny" => {
             if pos_args.len() != 1 || pos_args[0].trim().is_empty() {
@@ -617,8 +744,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed> {
                 return Err(format!("{cmd_name} does not take arguments"));
             }
             match cmd_name.as_str() {
-                "chat" => Command::Chat { agent, review, sandbox, plain },
-                "tui" => Command::Tui { agent, review, sandbox },
+                "chat" => Command::Chat { agent, review, plain },
+                "tui" => Command::Tui { agent, review },
                 "daemon" => Command::Daemon,
                 "members" => Command::Members,
                 "tasks" => Command::Tasks,
@@ -676,6 +803,59 @@ fn append_evidence(out: &mut String, task: &Value) {
             out.push_str(&format!("\n    {} more (use status --json).", index.len() - 8));
         }
     }
+    if task["status_truncated"] == true {
+        if let Some(id) = task["id"].as_str() {
+            out.push_str(&format!(
+                "\n  Status previews are truncated; page the full evidence with `teamagents evidence {id}`."
+            ));
+        }
+    }
+}
+
+fn evidence_text(value: &Value) -> String {
+    let id = value["id"].as_str().unwrap_or("?");
+    let root = value["root"].as_str().unwrap_or(id);
+    let round = value["round"].as_u64().unwrap_or(1);
+    let mut out = format!("Evidence {id} (root {root}, round {round})");
+    let Some(entries) = value["entries"].as_array() else {
+        return value.to_string();
+    };
+    if entries.is_empty() {
+        out.push_str("\n  No completed operations.");
+    }
+    for entry in entries {
+        out.push_str(&format!(
+            "\n  op {} | task {} | root {} | round {} | [{}]",
+            entry["op"].as_str().unwrap_or("?"),
+            entry["task"].as_str().unwrap_or("?"),
+            entry["root"].as_str().unwrap_or("?"),
+            entry["round"].as_u64().unwrap_or(1),
+            outcome_label(entry["ok"].as_bool())
+        ));
+        if let Some(action) = entry.get("action").and_then(Value::as_object) {
+            if let Some(text) = action.get("text").and_then(Value::as_str) {
+                out.push_str("\n    action: ");
+                out.push_str(text);
+            }
+        }
+        match entry.get("result") {
+            Some(Value::Null) => out.push_str("\n    result: (null)"),
+            Some(result) => {
+                if let Some(text) = result.get("text").and_then(Value::as_str) {
+                    out.push_str("\n    result: ");
+                    out.push_str(text);
+                }
+            }
+            None => {}
+        }
+    }
+    match value["next"].as_str() {
+        Some(next) => {
+            out.push_str(&format!("\n  next cursor: {next}\n  Continue with: teamagents evidence {id} {next}"))
+        }
+        None => out.push_str("\n  End of evidence."),
+    }
+    out
 }
 
 fn task_text(task: &Value) -> String {
@@ -723,7 +903,7 @@ fn task_text(task: &Value) -> String {
     if let Some(error) = task["stage_error"].as_str() {
         out.push_str(&format!("\n  Worker error: {}", preview(error, 160)));
     }
-    for key in ["policy", "sandbox", "verification", "check", "tool_state"] {
+    for key in ["policy", "verification", "check", "tool_state"] {
         if let Some(value) = task[key].as_str() {
             out.push_str(&format!("\n  {key}: {value}"));
         }
@@ -793,6 +973,22 @@ fn task_text(task: &Value) -> String {
     out
 }
 
+pub(crate) fn wb_write_receipt(value: &Value) -> String {
+    let mut receipt = format!(
+        "Whiteboard {} {} (seq {})",
+        display_value(&value["mode"]),
+        display_value(&value["key"]),
+        value["seq"].as_u64().unwrap_or(0)
+    );
+    if let Some(count) = value["mention_count"].as_u64() {
+        receipt.push_str(&format!(" — recipients notified: {count}"));
+    }
+    if let Some(entry) = WhiteboardEntry::from_value(&value["entry"]) {
+        receipt.push_str(&format!(" — {}", entry.freshness_summary()));
+    }
+    receipt
+}
+
 fn render(op: &str, value: &Value, machine: bool) -> String {
     if machine {
         return value.to_string();
@@ -812,34 +1008,39 @@ fn render(op: &str, value: &Value, machine: bool) -> String {
             }
         }
         "status" => task_text(value),
+        "evidence" => evidence_text(value),
         "whiteboard" => {
             let root = value["root"].as_str().unwrap_or("?");
             let seq = value["seq"].as_u64().unwrap_or(0);
             let Some(entries) = value["entries"].as_array() else {
                 return value.to_string();
             };
-            if entries.is_empty() {
-                return format!("Whiteboard {root} (seq {seq}): empty.");
+            let mut out = if entries.is_empty() {
+                format!("Whiteboard {root} (seq {seq}): empty.")
+            } else {
+                format!("Whiteboard {root} (seq {seq}, {} entries):", entries.len())
+            };
+            if let Some(recipients) = value["recipients"].as_array() {
+                let handles: Vec<_> = recipients.iter().filter_map(|r| r["mention"].as_str()).collect();
+                let available = if handles.is_empty() { "none".into() } else { handles.join(", ") };
+                out.push_str(&format!("\n  Available recipients: {available}"));
             }
-            let mut out = format!("Whiteboard {root} (seq {seq}, {} entries):", entries.len());
-            for e in entries {
-                let kind = e["kind"].as_str().unwrap_or("note");
-                let key = e["key"].as_str().unwrap_or("?");
-                let ver = e["version"].as_u64().unwrap_or(1);
-                let eseq = e["seq"].as_u64().unwrap_or(0);
-                let author = e["author_agent"].as_str().unwrap_or("?");
-                let status = e["status"].as_str().unwrap_or("active");
-                let body = preview(e["content"].as_str().unwrap_or(""), 200);
-                out.push_str(&format!("\n  [{kind}] {key} (v{ver}, seq {eseq}, @{author}, {status}): {body}"));
+            for entry in entries.iter().filter_map(WhiteboardEntry::from_value) {
+                out.push_str(&format!(
+                    "\n  [{}] {} (v{}, seq {}, @{}, {}, {}): {}",
+                    entry.kind,
+                    entry.key,
+                    entry.version,
+                    entry.seq,
+                    entry.author_agent,
+                    entry.status,
+                    entry.freshness_summary(),
+                    preview(&entry.content, 200),
+                ));
             }
             out
         }
-        "wb_write" => format!(
-            "Whiteboard {} {} (seq {})",
-            display_value(&value["mode"]),
-            display_value(&value["key"]),
-            value["seq"].as_u64().unwrap_or(0)
-        ),
+        "wb_write" => wb_write_receipt(value),
         "submit" => format!("Submitted {}", display_value(&value["id"])),
         "continue" => format!("Continued {} via node {}", display_value(&value["id"]), display_value(&value["node"])),
         "steer" => format!("Queued steering note for {}", display_value(&value["root"])),
@@ -860,7 +1061,11 @@ fn render(op: &str, value: &Value, machine: bool) -> String {
                 .map(|s| {
                     format!(
                         "{} ({}) — {} [{}]",
-                        s["name"].as_str().unwrap_or("?"),
+                        s["id"].as_str().filter(|id| !id.is_empty()).map(|id| format!("${id}")).unwrap_or_else(|| s
+                            ["name"]
+                            .as_str()
+                            .unwrap_or("?")
+                            .to_owned()),
                         s["scope"].as_str().unwrap_or("?"),
                         s["description"].as_str().unwrap_or(""),
                         s["path"].as_str().unwrap_or("")
@@ -923,12 +1128,12 @@ fn prompt(args: &[String]) -> Result<String> {
 }
 
 fn exec(client: Client, opt: ExecOptions, machine: bool) -> Result<()> {
-    let receipt = client.submit_full(&opt.agent, &prompt(&opt.args)?, opt.review, opt.check.as_deref(), opt.sandbox)?;
+    let receipt = client.submit_full(&opt.agent, &prompt(&opt.args)?, opt.review, opt.check.as_deref())?;
     wait_for_root(client, receipt, "submit", &opt, machine)
 }
 
 fn continue_cmd(client: Client, id: &str, opt: ExecOptions, machine: bool) -> Result<()> {
-    let receipt = client.continue_full(id, &prompt(&opt.args)?, opt.review, opt.check.as_deref(), opt.sandbox)?;
+    let receipt = client.continue_full(id, &prompt(&opt.args)?, opt.review, opt.check.as_deref())?;
     wait_for_root(client, receipt, "continue", &opt, machine)
 }
 
@@ -954,7 +1159,7 @@ fn review_cmd(client: Client, target: ReviewTarget, opt: ExecOptions, machine: b
     let diff = client.diff(base, commit)?;
     let custom = if opt.args.is_empty() { None } else { Some(opt.args.join(" ")) };
     let prompt = build_review_prompt(&target_desc, custom.as_deref(), &diff);
-    let receipt = client.submit_full(&opt.agent, &prompt, opt.review, opt.check.as_deref(), opt.sandbox)?;
+    let receipt = client.submit_full(&opt.agent, &prompt, opt.review, opt.check.as_deref())?;
     wait_for_root(client, receipt, "submit", &opt, machine)
 }
 
@@ -971,9 +1176,30 @@ fn emit_jsonl_event(kind: &str, payload: Value) -> Result<()> {
     output(&Value::Object(obj).to_string())
 }
 
+// Older daemons only report the root's own approval through approval_id/action. Newer ones list
+// every live approval in the tree (including batch operations on descendant stages).
+fn task_approvals(task: &Value, root_id: &str) -> Vec<(String, String, Value)> {
+    let mut approvals = Vec::new();
+    if let Some(rows) = task["pending_approvals"].as_array() {
+        for row in rows {
+            let Some(approval_id) = row["approval_id"].as_str() else {
+                continue;
+            };
+            let task_id = row["task"].as_str().unwrap_or(root_id);
+            approvals.push((task_id.to_owned(), approval_id.to_owned(), row["action"].clone()));
+        }
+    } else if task["status"] == "approval" {
+        if let Some(approval_id) = task["approval_id"].as_str() {
+            let task_id = task["id"].as_str().unwrap_or(root_id);
+            approvals.push((task_id.to_owned(), approval_id.to_owned(), task["action"].clone()));
+        }
+    }
+    approvals
+}
+
 fn wait_for_root(client: Client, receipt: Value, op: &str, opt: &ExecOptions, machine: bool) -> Result<()> {
     if opt.detach {
-        return output(&render(op, &receipt, machine));
+        return if opt.jsonl { emit_jsonl_event("submitted", receipt) } else { output(&render(op, &receipt, machine)) };
     }
     let id = field(&receipt, "id")?.to_owned();
     if opt.jsonl {
@@ -995,19 +1221,29 @@ fn wait_for_root(client: Client, receipt: Value, op: &str, opt: &ExecOptions, ma
     // The worker only reads; dropping this client never cancels or re-submits the task.
     let start = Instant::now();
     let (tx, rx) = mpsc::sync_channel(1);
-    let query = json!({"op":"status", "id":id});
-    thread::spawn(move || loop {
-        let status = client.call(query.clone());
-        let finished =
-            status.as_ref().map_or(true, |v| v["status"].as_str().is_none_or(|s| is_terminal_str(s) || s == "input"));
-        if tx.send(status).is_err() || finished {
-            break;
+    let query_id = id.clone();
+    thread::spawn(move || {
+        let mut after = None;
+        loop {
+            let mut query = json!({"op":"status", "id":query_id});
+            if let Some(cursor) = after {
+                query["pending_approval_cursor"] = json!(cursor);
+            }
+            let status = client.call(query);
+            after = status.as_ref().ok().and_then(|v| v["pending_approval_cursor"].as_i64());
+            let finished = status
+                .as_ref()
+                .map_or(true, |v| v["status"].as_str().is_none_or(|s| is_terminal_str(s) || s == "input"));
+            if tx.send(status).is_err() || finished {
+                break;
+            }
+            thread::sleep(POLL);
         }
-        thread::sleep(POLL);
     });
     let mut last = receipt;
     let mut last_live = Value::Null;
     let mut last_plan = Value::Null;
+    let mut announced = HashSet::new();
     loop {
         let disconnected = || format!("lost status reader for {id}");
         let task = if let Some(timeout) = opt.timeout {
@@ -1024,6 +1260,25 @@ fn wait_for_root(client: Client, receipt: Value, op: &str, opt: &ExecOptions, ma
             rx.recv().map_err(|_| disconnected())??
         };
         let status = field(&task, "status")?.to_owned();
+        for (task_id, approval_id, action) in task_approvals(&task, &id) {
+            if !announced.insert(approval_id.clone()) {
+                continue;
+            }
+            if opt.jsonl {
+                emit_jsonl_event(
+                    "approval",
+                    json!({"id": id, "task_id": task_id, "approval_id": approval_id, "action": action}),
+                )?;
+            } else if !machine {
+                eprintln!(
+                    "{}",
+                    sanitize_terminal(&format!(
+                        "Approval required for task {task_id}: {} (approval_id {approval_id})",
+                        preview(&action.to_string(), 160)
+                    ))
+                );
+            }
+        }
         if opt.jsonl {
             if !task["live"].is_null() && task["live"] != last_live {
                 last_live = task["live"].clone();
@@ -1050,19 +1305,21 @@ fn wait_for_root(client: Client, receipt: Value, op: &str, opt: &ExecOptions, ma
             }
             return if status == "done" { Ok(()) } else { Err(format!("task {id} {status}")) };
         }
-        if status == "approval" && last != task {
-            if opt.jsonl {
-                emit_jsonl_event(
-                    "approval",
-                    json!({"id": id, "approval_id": task["approval_id"], "action": task["action"]}),
-                )?;
-            } else if !machine {
-                eprintln!("{}", sanitize_terminal(&task_text(&task)));
-            }
-        }
         last = task;
     }
-    output(&render(if last.get("status").is_some() { "status" } else { "submit" }, &last, machine))?;
+    if opt.jsonl {
+        let status = last.get("status").cloned().unwrap_or(Value::Null);
+        emit_jsonl_event(
+            "timeout",
+            json!({
+                "id": id,
+                "status": status,
+                "timeout_seconds": opt.timeout.map(|timeout| timeout.as_secs())
+            }),
+        )?;
+    } else {
+        output(&render(if last.get("status").is_some() { "status" } else { "submit" }, &last, machine))?;
+    }
     Err(format!("timed out waiting for {id}; reconnect with status {id}"))
 }
 
@@ -1519,56 +1776,92 @@ fn model_command(client: &Client, args: &str, machine: bool) -> Result<()> {
     output(&text)
 }
 
-fn mcp_cli_command(action: McpAction, machine: bool) -> Result<()> {
-    match action {
+fn mcp_result(action: McpAction, machine: bool) -> Result<String> {
+    let message = |value: Value, text: String| if machine { value.to_string() } else { text };
+    Ok(match action {
         McpAction::List => {
-            let config_path = mcp::mcp_config_path_display();
-            let servers = mcp::list_servers()?;
-            let val = json!({"config_path": config_path, "servers": servers});
-            output(&render("mcp", &val, machine))
+            let val = json!({"config_path": mcp::mcp_config_path_display(), "servers": mcp::list_servers()?});
+            render("mcp", &val, machine)
+        }
+        McpAction::Get(name) => {
+            let value = json!({"name": name, "server": mcp::get_server(&name)?});
+            if machine {
+                value.to_string()
+            } else {
+                serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+            }
         }
         McpAction::Add { name, spec } => {
-            let path = mcp::upsert_server(&name, spec)?;
-            if machine {
-                output(&json!({"saved": name, "path": path.display().to_string()}).to_string())
-            } else {
-                output(&format!("Saved MCP server '{name}' to {}.", path.display()))
-            }
+            let path = mcp::upsert_server(&name, *spec)?;
+            message(json!({"saved": name, "path": path}), format!("Saved MCP server '{name}' to {}.", path.display()))
         }
         McpAction::Remove(name) => {
             let path = mcp::remove_server(&name)?;
-            if machine {
-                output(&json!({"removed": name, "path": path.display().to_string()}).to_string())
-            } else {
-                output(&format!("Removed MCP server '{name}' from {}.", path.display()))
-            }
+            message(
+                json!({"removed": name, "path": path}),
+                format!("Removed MCP server '{name}' from {}.", path.display()),
+            )
+        }
+        McpAction::Enable { name, enabled } => {
+            let path = mcp::set_enabled(&name, enabled)?;
+            let state = if enabled { "enabled" } else { "disabled" };
+            message(
+                json!({"server": name, "enabled": enabled, "path": path}),
+                format!("MCP server '{name}' is {state}."),
+            )
         }
         McpAction::Tools(server) => {
-            let tools = mcp::list_tools(server.as_deref())?;
             if machine {
-                return output(&json!({"server": server, "tools": tools}).to_string());
+                json!({"server": server, "tools": mcp::list_tools(server.as_deref())?}).to_string()
+            } else {
+                mcp::list_tools_text(server.as_deref())?
             }
-            output(&mcp::list_tools_text(server.as_deref())?)
         }
-    }
+        McpAction::Import(source) => {
+            let imported = mcp::import_codex(&source)?;
+            message(json!({"imported": imported}), format!("Imported MCP servers: {}.", imported.join(", ")))
+        }
+        McpAction::OAuth { name, login } => {
+            let spec = mcp::get_server(&name)?;
+            let McpServerSpec::Http { url, bearer_token_env, env_http_headers, oauth_client_id, settings } = spec
+            else {
+                return Err("MCP OAuth requires a Streamable HTTP server".into());
+            };
+            if login {
+                if !settings.enabled {
+                    return Err("enable the MCP server before signing in".into());
+                }
+                if bearer_token_env.is_some()
+                    || env_http_headers.keys().any(|h| h.eq_ignore_ascii_case("authorization"))
+                {
+                    return Err("MCP server already uses an Authorization environment reference".into());
+                }
+                mcp::oauth::login(&name, &url, oauth_client_id.as_deref())?;
+            } else {
+                mcp::oauth::logout(&name, &url, oauth_client_id.as_deref())?;
+            }
+            let state = if login { "Signed in to" } else { "Signed out of" };
+            message(json!({"server": name, "signed_in": login}), format!("{state} MCP server '{name}'."))
+        }
+        McpAction::Resources { server, templates } => mcp::resources_text(&server, templates)?,
+        McpAction::Read { server, uri } => mcp::read_resource_text(&server, &uri)?,
+    })
 }
 
-fn chat_plain(
-    client: &Client,
-    initial_agent: &str,
-    review: bool,
-    initial_sandbox: SandboxMode,
-    machine: bool,
-) -> Result<()> {
+pub(crate) fn mcp_slash(args: &str, machine: bool) -> Result<String> {
+    let args = std::iter::once("mcp").chain(args.split_whitespace()).map(OsString::from);
+    let Parsed { command: Command::Mcp(action), .. } = parse(args)? else {
+        return Err("see /help for MCP management commands".into());
+    };
+    mcp_result(action, machine)
+}
+
+fn chat_plain(client: &Client, initial_agent: &str, review: bool, machine: bool) -> Result<()> {
     let mut agent = initial_agent.to_owned();
-    let mut sandbox = initial_sandbox;
     let mut active_root: Option<String> = None;
     if !machine && io::stdin().is_terminal() {
         let mode = if review { "individual action review" } else { "unattended" };
-        output(&format!(
-            "New session with {agent} ({mode}, {}). Enter a task, or /help for commands.",
-            sandbox.as_str()
-        ))?;
+        output(&format!("New session with {agent} ({mode}). Enter a task, or /help for commands."))?;
     }
     let tracker = Mutex::new(QuestionTracker::default());
     let show = |task: &Value| {
@@ -1586,8 +1879,8 @@ fn chat_plain(
         tracker.lock().unwrap().clear_answered(id);
         Ok(())
     };
-    let submit = |agent: &str, text: &str, sandbox: SandboxMode| -> Result<String> {
-        let receipt = client.submit_full(agent, text, review, None, sandbox)?;
+    let submit = |agent: &str, text: &str| -> Result<String> {
+        let receipt = client.submit_full(agent, text, review, None)?;
         let id = field(&receipt, "id")?.to_owned();
         if machine || review {
             output(&render("submit", &receipt, machine))?;
@@ -1647,40 +1940,11 @@ fn chat_plain(
                             "Started a new session. Enter a task, or /help for commands.".into()
                         })
                     }
-                    ("sandbox", None, None) => output(&if machine {
-                        json!({"sandbox": sandbox.as_str()}).to_string()
-                    } else {
-                        format!("Sandbox mode: {}.", sandbox.as_str())
-                    }),
-                    ("sandbox", Some(mode_str), None) => {
-                        sandbox = SandboxMode::parse(mode_str)?;
-                        output(&if machine {
-                            json!({"sandbox": sandbox.as_str()}).to_string()
-                        } else {
-                            format!("Sandbox mode set to {}.", sandbox.as_str())
-                        })
-                    }
-                    ("staged", None, None) => {
-                        sandbox = if sandbox.is_staged() { SandboxMode::Direct } else { SandboxMode::Staged };
-                        output(&if machine {
-                            json!({"staged": sandbox.is_staged(), "sandbox": sandbox.as_str()}).to_string()
-                        } else {
-                            format!("Sandbox mode: {}.", sandbox.as_str())
-                        })
-                    }
-                    ("staged", Some(mode @ ("on" | "off")), None) => {
-                        sandbox = if mode == "on" { SandboxMode::Staged } else { SandboxMode::Direct };
-                        output(&if machine {
-                            json!({"staged": sandbox.is_staged(), "sandbox": sandbox.as_str()}).to_string()
-                        } else {
-                            format!("Sandbox mode set to {}.", sandbox.as_str())
-                        })
-                    }
                     ("plan", Some(_), _) => {
                         let plan_prompt = format!(
                             "Create a concise, verified implementation plan (read-only analysis; do not modify files). Use update_plan to publish concrete steps.\n\nRequest:\n{args}"
                         );
-                        match submit(&agent, &plan_prompt, SandboxMode::ReadOnly) {
+                        match submit(&agent, &plan_prompt) {
                             Ok(id) => {
                                 active_root = Some(id);
                                 Ok(())
@@ -1699,7 +1963,7 @@ fn chat_plain(
                         let prompt = format!(
                             "Perform a read-only code review focusing on bugs, security risks, missing checks, and regressions.\n\n```diff\n{diff}\n```"
                         );
-                        match submit(&agent, &prompt, SandboxMode::ReadOnly) {
+                        match submit(&agent, &prompt) {
                             Ok(id) => {
                                 active_root = Some(id);
                                 Ok(())
@@ -1735,67 +1999,21 @@ fn chat_plain(
                         let skills = client.skills()?;
                         output(&render("skills", &json!({"skills": skills}), machine))
                     }
-                    ("mcp", None, None) => {
+                    ("mcp", None | Some("list"), None) => {
                         let (config_path, servers) = client.mcp_status()?;
                         output(&render("mcp", &json!({"config_path": config_path, "servers": servers}), machine))
                     }
-                    ("wb", _, _) => {
-                        let Some(root_id) = active_root.as_deref() else {
-                            return Err("start or select a session first before using /wb".into());
-                        };
-                        if args.is_empty() {
+                    ("mcp", _, _) => mcp_slash(args, machine).and_then(|text| output(&text)),
+                    ("wb", _, _) => match active_root.as_deref() {
+                        None => Err("start or select a session first before using /wb".into()),
+                        Some(root_id) if args.is_empty() || args == "get" => {
                             command(client, "whiteboard", Some(root_id), machine)
-                        } else {
-                            let mut wb_parts = args.split_whitespace();
-                            let first = wb_parts.next().unwrap();
-                            let value = match first {
-                                "resolve" => {
-                                    let Some(raw_key) = wb_parts.next() else {
-                                        return Err("/wb resolve requires KEY".into());
-                                    };
-                                    let (kind, key) = parse_wb_kind_key(raw_key);
-                                    let rest = args
-                                        .split_once("resolve")
-                                        .unwrap()
-                                        .1
-                                        .trim_start()
-                                        .split_once(raw_key)
-                                        .map(|(_, t)| t.trim())
-                                        .filter(|t| !t.is_empty());
-                                    client.wb_write(root_id, &key, "resolve", kind.as_deref(), rest)?
-                                }
-                                "delete" => {
-                                    let Some(raw_key) = wb_parts.next() else {
-                                        return Err("/wb delete requires KEY".into());
-                                    };
-                                    let (_, key) = parse_wb_kind_key(raw_key);
-                                    client.wb_write(root_id, &key, "delete", None, None)?
-                                }
-                                "append" => {
-                                    let Some(raw_key) = wb_parts.next() else {
-                                        return Err("/wb append requires KEY TEXT".into());
-                                    };
-                                    let (kind, key) = parse_wb_kind_key(raw_key);
-                                    let body = args
-                                        .split_once("append")
-                                        .unwrap()
-                                        .1
-                                        .trim_start()
-                                        .split_once(raw_key)
-                                        .map(|(_, t)| t.trim())
-                                        .unwrap_or("");
-                                    client.wb_write(root_id, &key, "append", kind.as_deref(), Some(body))?
-                                }
-                                raw_key => {
-                                    let (kind, key) = parse_wb_kind_key(raw_key);
-                                    let body = args.split_once(raw_key).map(|(_, t)| t.trim()).unwrap_or("");
-                                    client.wb_write(root_id, &key, "set", kind.as_deref(), Some(body))?
-                                }
-                            };
-                            output(&render("wb_write", &value, machine))
                         }
-                    }
-                    ("new", Some(_), _) => match submit(&agent, args, sandbox) {
+                        Some(root_id) => parse_wb_slash(args)
+                            .and_then(|write| client.wb_write(root_id, &write))
+                            .and_then(|value| output(&render("wb_write", &value, machine))),
+                    },
+                    ("new", Some(_), _) => match submit(&agent, args) {
                         Ok(id) => {
                             active_root = Some(id);
                             Ok(())
@@ -1813,7 +2031,7 @@ fn chat_plain(
                     Ok(Some(id)) => answer(&id, line),
                     Ok(None) => {
                         if let Some(root_id) = active_root.as_deref() {
-                            match client.continue_full(root_id, line, review, None, sandbox) {
+                            match client.continue_full(root_id, line, review, None) {
                                 Ok(receipt) => {
                                     if machine || review {
                                         output(&render("continue", &receipt, machine))
@@ -1824,7 +2042,7 @@ fn chat_plain(
                                 Err(e) => Err(e),
                             }
                         } else {
-                            match submit(&agent, line, sandbox) {
+                            match submit(&agent, line) {
                                 Ok(id) => {
                                     active_root = Some(id);
                                     Ok(())
@@ -1861,7 +2079,14 @@ fn run_cli() -> Result<()> {
             };
         }
         Command::Provider(action) => return provider_cli_command(action, global.json),
-        Command::Mcp(action) => return mcp_cli_command(action, global.json),
+        Command::Mcp(action) => {
+            if matches!(action, McpAction::OAuth { login: true, .. }) {
+                for path in global.workspace.iter().chain(&global.session) {
+                    crate::oauth::ensure_disjoint(path)?;
+                }
+            }
+            return output(&mcp_result(action, global.json)?);
+        }
         _ => {}
     }
 
@@ -1869,19 +2094,19 @@ fn run_cli() -> Result<()> {
     let interactive_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     match cmd {
         Command::Daemon => daemon::serve(&client.session, &client.workspace),
-        Command::Tui { agent, review, sandbox } => {
+        Command::Tui { agent, review } => {
             if !interactive_tty {
                 return Err(
                     "tui requires an interactive terminal; use `teamagents chat --plain` or `teamagents exec`".into()
                 );
             }
-            crate::tui::run(client, agent, review, sandbox, None)
+            crate::tui::run(client, agent, review, None)
         }
-        Command::Chat { agent, review, sandbox, plain } => {
+        Command::Chat { agent, review, plain } => {
             if !global.json && !plain && interactive_tty {
-                crate::tui::run(client, agent, review, sandbox, None)
+                crate::tui::run(client, agent, review, None)
             } else {
-                chat_plain(&client, &agent, review, sandbox, global.json)
+                chat_plain(&client, &agent, review, global.json)
             }
         }
         Command::Exec(opt) => exec(client, opt, global.json),
@@ -1903,7 +2128,7 @@ fn run_cli() -> Result<()> {
             if !opt.args.is_empty() {
                 continue_cmd(client, &target_id, opt, global.json)
             } else if !global.json && interactive_tty {
-                crate::tui::run(client, opt.agent, opt.review, opt.sandbox, Some(target_id))
+                crate::tui::run(client, opt.agent, opt.review, Some(target_id))
             } else {
                 command(&client, "status", Some(&target_id), global.json)
             }
@@ -1925,8 +2150,8 @@ fn run_cli() -> Result<()> {
             output(&render("skills", &json!({"skills": skills}), global.json))
         }
         Command::Whiteboard { id, write: None } => command(&client, "whiteboard", Some(&id), global.json),
-        Command::Whiteboard { id, write: Some((key, mode, kind, content)) } => {
-            let value = client.wb_write(&id, &key, &mode, kind.as_deref(), content.as_deref())?;
+        Command::Whiteboard { id, write: Some(write) } => {
+            let value = client.wb_write(&id, &write)?;
             output(&render("wb_write", &value, global.json))
         }
         Command::Answer { root_id, text } => {
@@ -1936,6 +2161,10 @@ fn run_cli() -> Result<()> {
         Command::Members => command(&client, "members", None, global.json),
         Command::Tasks => command(&client, "tasks", None, global.json),
         Command::Status { id } => command(&client, "status", Some(&id), global.json),
+        Command::Evidence { id, cursor } => {
+            let value = client.evidence_page(&id, cursor.as_deref())?;
+            output(&render("evidence", &value, global.json))
+        }
         Command::Cancel { id } => command(&client, "cancel", Some(&id), global.json),
         Command::Delete { id } => command(&client, "delete", Some(&id), global.json),
         Command::Approve { id } => command(&client, "approve", Some(&id), global.json),
@@ -1953,6 +2182,109 @@ mod tests {
 
     fn options(args: &[&str]) -> Result<Parsed> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn mcp_management_parses_policies_and_requires_explicit_import_path() {
+        let parsed = options(&[
+            "mcp",
+            "add",
+            "docs",
+            "--url",
+            "https://docs.example/mcp",
+            "--header-env",
+            "X-Docs=DOCS_ENV",
+            "--oauth-client-id",
+            "docs-public",
+            "--allow-tool",
+            "read",
+            "--deny-tool",
+            "write",
+            "--required",
+            "--disabled",
+            "--startup-timeout-sec",
+            "0.25",
+            "--tool-timeout-sec",
+            "60",
+        ])
+        .unwrap();
+        let Command::Mcp(McpAction::Add { spec, .. }) = parsed.command else { panic!() };
+        let McpServerSpec::Http { settings, env_http_headers, oauth_client_id, .. } = *spec else { panic!() };
+        assert!(settings.required && !settings.enabled);
+        assert_eq!(settings.startup_timeout(), Duration::from_millis(250));
+        assert_eq!(settings.tool_timeout(), Duration::from_secs(60));
+        assert_eq!(settings.enabled_tools.unwrap(), ["read"]);
+        assert_eq!(settings.disabled_tools, ["write"]);
+        assert_eq!(env_http_headers["X-Docs"], "DOCS_ENV");
+        assert_eq!(oauth_client_id.as_deref(), Some("docs-public"));
+        assert!(matches!(options(&["mcp", "import", "codex", "trusted.toml"]).unwrap().command,
+            Command::Mcp(McpAction::Import(path)) if path == std::path::Path::new("trusted.toml")));
+        assert!(matches!(options(&["mcp", "read", "docs", "app://docs/a"]).unwrap().command,
+            Command::Mcp(McpAction::Read { server, uri }) if server == "docs" && uri == "app://docs/a"));
+        for args in [
+            &["mcp", "import-codex"][..],
+            &["mcp", "tools", "--required"],
+            &["mcp", "read", "docs"],
+            &["exec", "--tool-timeout-sec", "30", "x"],
+            &["mcp", "list", "--tool-timeout-sec", "30"],
+            &["mcp", "add", "docs", "--url", "https://docs.example", "--env", "A"],
+            &["mcp", "add", "docs", "--command", "x", "--header-env", "X=Y"],
+            &[
+                "mcp",
+                "add",
+                "docs",
+                "--url",
+                "https://docs.example",
+                "--bearer-token-env",
+                "TOKEN",
+                "--header-env",
+                "Authorization=AUTH",
+            ],
+            &["mcp", "add", "docs", "--command", "x", "--env", "X=do-not-echo"],
+            &["mcp", "add", "docs", "--command", "x", "--tool-timeout-sec", "inf"],
+        ] {
+            assert!(options(args).is_err_and(|e| !e.contains("do-not-echo")));
+        }
+    }
+
+    #[test]
+    fn board_mentions_require_explicit_targets_and_leave_literal_text_intact() {
+        for args in [
+            &["wb", "r", "--mention", "@all"][..],
+            &["wb", "r", "set", "k", "--mention", "@user"],
+            &["wb", "r", "set", "k", "note", "--mention"],
+            &["wb", "r", "set", "k", "note", "--mention", "user"],
+            &["wb", "r", "set", "k", "note", "--mention", "@"],
+            &["exec", "note", "--mention", "@user"],
+        ] {
+            assert!(options(args).is_err(), "{args:?}");
+        }
+        let Command::Whiteboard { write: Some(literal), .. } =
+            options(&["wb", "r", "set", "k", "--", "--mention", "@name"]).unwrap().command
+        else {
+            panic!("expected a write")
+        };
+        assert_eq!(literal.content.as_deref(), Some("--mention @name"));
+        assert!(literal.mentions.is_empty());
+        assert_eq!(parse_wb_slash("set k -- --mention @name").unwrap(), literal);
+        for args in [
+            "append k --mention @user",
+            "set k body --mention",
+            "resolve k --mention user",
+            "delete k --mention @",
+            "set --mention @user",
+            "k text --mention @user extra",
+        ] {
+            assert!(parse_wb_slash(args).is_err(), "{args}");
+        }
+        let append = parse_wb_slash("append note:k first line\n  second @text --mention @worker").unwrap();
+        assert_eq!(append.content.as_deref(), Some("first line\n  second @text"));
+        assert_eq!(append.mentions, ["@worker"]);
+        for mode in ["resolve", "delete", "del"] {
+            let write = parse_wb_slash(&format!("{mode} k --mention @all")).unwrap();
+            assert_eq!(write.mentions, ["@all"]);
+            assert!(write.content.is_none());
+        }
     }
 
     #[test]
@@ -1996,21 +2328,17 @@ mod tests {
             Command::Chat { plain: true, review: true, .. }
         ));
         assert!(matches!(
-            options(&["--review", "--staged", "tui", "--agent", "builder"]).unwrap().command,
-            Command::Tui { ref agent, review: true, sandbox: SandboxMode::Staged } if agent == "builder"
+            options(&["--review", "tui", "--agent", "builder"]).unwrap().command,
+            Command::Tui { ref agent, review: true } if agent == "builder"
         ));
         assert!(matches!(
-            options(&["exec", "--staged", "--jsonl", "run"]).unwrap().command,
-            Command::Exec(ref opt) if opt.sandbox == SandboxMode::Staged && opt.jsonl
-        ));
-        assert!(matches!(
-            options(&["exec", "--sandbox", "read-only", "inspect"]).unwrap().command,
-            Command::Exec(ref opt) if opt.sandbox == SandboxMode::ReadOnly
+            options(&["exec", "--jsonl", "run"]).unwrap().command,
+            Command::Exec(ref opt) if opt.jsonl
         ));
         assert!(matches!(
             options(&["review", "--base", "main", "check security"]).unwrap().command,
             Command::Review { target: ReviewTarget::Base(ref b), ref opt }
-                if b == "main" && opt.sandbox == SandboxMode::ReadOnly && opt.args == vec!["check security"]
+                if b == "main" && opt.args == vec!["check security"]
         ));
         assert!(matches!(
             options(&["resume", "r1", "next step"]).unwrap().command,
@@ -2031,18 +2359,28 @@ mod tests {
         assert!(matches!(options(&["skills"]).unwrap().command, Command::Skills));
         assert!(matches!(
             options(&["mcp", "add", "srv", "--url", "https://mcp.example.com", "--bearer-token-env", "MCP_TOKEN"]).unwrap().command,
-            Command::Mcp(McpAction::Add { ref name, spec: McpServerSpec::Http { ref url, bearer_token_env: Some(ref env) } })
-                if name == "srv" && url == "https://mcp.example.com" && env == "MCP_TOKEN"
+            Command::Mcp(McpAction::Add { ref name, ref spec })
+                if name == "srv" && matches!(spec.as_ref(), McpServerSpec::Http { url, bearer_token_env: Some(env), .. } if url == "https://mcp.example.com" && env == "MCP_TOKEN")
         ));
-        assert!(options(&["exec", "--staged", "--sandbox", "read-only", "bad"]).is_err());
+        assert!(options(&["exec", "--staged", "bad"]).is_err());
+        assert!(options(&["exec", "--sandbox", "read-only", "bad"]).is_err());
         assert!(matches!(
             options(&["whiteboard", "r1", "set", "contract:api", "v1 schema"]).unwrap().command,
-            Command::Whiteboard { ref id, write: Some((ref key, ref mode, Some(ref kind), Some(ref text))) }
-                if id == "r1" && key == "api" && mode == "set" && kind == "contract" && text == "v1 schema"
+            Command::Whiteboard { id, write: Some(write) }
+                if id == "r1" && write.key == "api" && write.mode == "set" && write.kind.as_deref() == Some("contract")
+                    && write.content.as_deref() == Some("v1 schema") && write.mentions.is_empty()
         ));
         assert!(matches!(
             options(&["delete", "r1"]).unwrap().command,
             Command::Delete { ref id } if id == "r1"
+        ));
+        assert!(matches!(
+            options(&["evidence", "r1"]).unwrap().command,
+            Command::Evidence { ref id, cursor: None } if id == "r1"
+        ));
+        assert!(matches!(
+            options(&["evidence", "r1", "cursor-1"]).unwrap().command,
+            Command::Evidence { ref id, cursor: Some(ref c) } if id == "r1" && c == "cursor-1"
         ));
         assert!(matches!(
             options(&["continue", "n1", "--review", "--check", "cargo test", "--detach", "follow", "up"]).unwrap().command,
@@ -2062,10 +2400,14 @@ mod tests {
             &["answer", "t1"],
             &["answer", "t1", " "],
             &["status", "a", "b"],
+            &["evidence"],
+            &["evidence", "r1", "c", "extra"],
+            &["evidence", " "],
             &["exec", "--timeout", "-1"],
             &["--check", "x", "tasks"],
             &["tasks", "--review"],
             &["tasks", "--staged"],
+            &["tasks", "--sandbox", "direct"],
             &["chat", "--timeout", "1"],
             &["exec", "--plain"],
             &["tasks", "--plain"],

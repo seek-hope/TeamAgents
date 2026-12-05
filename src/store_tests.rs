@@ -32,15 +32,7 @@ impl Store {
         review: bool,
         tree: bool,
     ) -> Result<String> {
-        self.create_root(
-            agent,
-            prompt,
-            check,
-            review,
-            SandboxMode::Direct,
-            tree.then_some(&ModelSettings::default()),
-            None,
-        )
+        self.create_root(agent, prompt, check, review, tree.then_some(&ModelSettings::default()), None, &[])
     }
 }
 
@@ -103,7 +95,8 @@ fn private_histories_persist_and_only_explicit_messages_cross_agents() {
     assert_eq!(root_status["evidence"], json!([]));
     assert_eq!(
         root_status["subtree_receipts"],
-        json!([{"task":child.task,"agent":"peer","op":"edit_file","label":"file","ok":true}])
+        json!([{"id":s.evidence_page(&child.task,None).unwrap()["entries"][0]["op"],"root":root,"round":1,
+            "task":child.task,"agent":"peer","op":"edit_file","label":"file","ok":true}])
     );
     assert!(!root_status.to_string().contains("private edit body"));
     assert!(!root_status.to_string().contains("private beta receipt"));
@@ -264,7 +257,10 @@ fn approvals_are_one_shot_exact_and_survive_all_pre_start_boundaries() {
     s.tool_result(&t, Err("conflicting edit")).unwrap();
     assert!(s.tool_result(&t, Ok("not applied")).is_err());
     let task = s.task(&t).unwrap();
-    assert_eq!(task["evidence"], json!([{"action":edit,"ok":false,"result":"conflicting edit"}]));
+    assert_eq!(
+        task["evidence"],
+        json!([{"id":second,"task":t,"root":t,"round":1,"action":edit,"ok":false,"result":"conflicting edit"}])
+    );
     assert!(chat(&claim(&mut s, &t)).contains("conflicting edit"));
 }
 
@@ -299,6 +295,241 @@ fn uncertain_tool_recovers_once_and_invalidates_all_ancestors() {
 }
 
 #[test]
+fn recovered_partial_batch_fences_its_worker_and_keeps_siblings_runnable() {
+    use crate::model::{ModelAction, ModelOutput};
+
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit("default", "fan out work").unwrap();
+    claim(&mut s, &root);
+    handoff(&mut s, &root, &[("alpha", "first part"), ("beta", "second part")]).unwrap();
+    let alpha = turn(&mut s);
+    let beta = turn(&mut s);
+
+    // Alpha starts only its first read-only job; the second stays ready when the process dies.
+    let alpha_batch = ModelOutput {
+        actions: vec![
+            ModelAction {
+                action: json!({"op":"read_file","path":"alpha-one"}),
+                call_id: Some("a1".into()),
+                fc_id: None,
+                raw_arguments: None,
+            },
+            ModelAction {
+                action: json!({"op":"read_file","path":"alpha-two"}),
+                call_id: Some("a2".into()),
+                fc_id: None,
+                raw_arguments: None,
+            },
+        ],
+        commentary: None,
+        reasoning_summary: None,
+        meta: None,
+        usage: None,
+    };
+    s.apply_model_output(&alpha.task, &alpha_batch).unwrap();
+    let started = s.claim_tool_job().unwrap().unwrap();
+    assert_eq!(started.task, alpha.task);
+    assert_eq!(started.action["path"], "alpha-one");
+
+    // Beta's independent sibling job is still unstarted and must keep working after recovery.
+    s.request_tool(&beta.task, &json!({"op":"read_file","path":"beta"})).unwrap();
+    drop(s);
+
+    let mut s = home.open();
+    s.recover().unwrap();
+    assert_eq!(s.task(&alpha.task).unwrap()["status"], "unknown");
+    let states: Vec<String> = {
+        let mut q = s.db.prepare("SELECT state FROM operations WHERE task=?1 ORDER BY seq_idx,rowid").unwrap();
+        q.query_map([&alpha.task], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    assert_eq!(states, vec!["unknown".to_owned(), "cancelled".to_owned()]);
+
+    let sibling = s.claim_tool_job().unwrap().unwrap();
+    assert_eq!(sibling.task, beta.task);
+    assert_eq!(sibling.action, json!({"op":"read_file","path":"beta"}));
+    s.tool_result_op(&sibling.op_id, Ok("beta bytes")).unwrap();
+    // The fenced alpha row is never replayed, so nothing else is claimable.
+    assert!(s.claim_tool_job().unwrap().is_none());
+
+    let beta_turn = claim(&mut s, &beta.task);
+    finish(&mut s, &beta_turn.task, "beta done");
+    let reporter = turn(&mut s);
+    let body = packet(&reporter);
+    assert_eq!(body["outcome"], "unknown");
+    assert!(body["leaf_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|leaf| leaf["task"] == beta.task && leaf["status"] == "done"));
+    finish(&mut s, &reporter.task, "partial report");
+    assert!(s.claim_tool_job().unwrap().is_none() && s.claim().unwrap().is_none());
+}
+
+#[test]
+fn interrupted_review_batch_cannot_be_approved_or_executed() {
+    use crate::model::{ModelAction, ModelOutput};
+
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_with_policy("default", "reviewed batch", None, true).unwrap();
+    claim(&mut s, &root);
+    let batch = ModelOutput {
+        actions: vec![
+            ModelAction {
+                action: json!({"op":"shell","command":"first"}),
+                call_id: None,
+                fc_id: None,
+                raw_arguments: None,
+            },
+            ModelAction {
+                action: json!({"op":"shell","command":"second"}),
+                call_id: None,
+                fc_id: None,
+                raw_arguments: None,
+            },
+        ],
+        commentary: None,
+        reasoning_summary: None,
+        meta: None,
+        usage: None,
+    };
+    s.apply_model_output(&root, &batch).unwrap();
+    let first = s.task(&root).unwrap()["approval_id"].as_str().unwrap().to_owned();
+    s.approve(&first, true).unwrap();
+    let second = s.task(&root).unwrap()["approval_id"].as_str().unwrap().to_owned();
+    assert_eq!(s.claim_tool_job().unwrap().unwrap().action, json!({"op":"shell","command":"first"}));
+    drop(s);
+
+    // The first job started without a durable result, so the still-pending approval is fenced.
+    let mut s = home.open();
+    s.recover().unwrap();
+    assert!(s.approve(&second, true).is_err());
+    assert!(s.claim_tool_job().unwrap().is_none());
+    let task = s.task(&root).unwrap();
+    assert_eq!(task["status"], "unknown");
+    assert_eq!(task["tool_state"], "unknown");
+    let states: Vec<String> = {
+        let mut q = s.db.prepare("SELECT state FROM operations WHERE task=?1 ORDER BY seq_idx,rowid").unwrap();
+        q.query_map([&root], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    assert_eq!(states, vec!["unknown".to_owned(), "cancelled".to_owned()]);
+    assert!(s.claim().unwrap().is_none());
+}
+
+#[test]
+fn terminal_stage_rejects_stale_ready_rows_but_still_runs_authorized_verify() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_checked("default", "checked stage", Some("exact check")).unwrap();
+    claim(&mut s, &root);
+
+    // Simulate an older store that left an unstarted batch row behind; it precedes the check row.
+    s.db.execute(
+        "INSERT INTO operations(id,task,action,state,round,batch_id,seq_idx)
+         VALUES ('stale-ready',?1,'{\"op\":\"shell\",\"command\":\"touch stale\"}','ready',1,'old-batch',1)",
+        [&root],
+    )
+    .unwrap();
+    finish(&mut s, &root, "stage done");
+    drop(s);
+
+    let mut s = home.open();
+    // The claim predicate alone skips the stale row even before recovery runs.
+    let verify = s.claim_tool_job().unwrap().unwrap();
+    assert_eq!(verify.task, root);
+    assert_eq!(verify.action, json!({"op":"verify","command":"exact check"}));
+    s.tool_result_op(&verify.op_id, Ok("passed output")).unwrap();
+    assert_eq!(s.task(&root).unwrap()["verification"], "passed");
+
+    // A stale approval on the terminal stage is neither approvable nor executable.
+    s.db.execute(
+        "INSERT INTO operations(id,task,action,state,round,batch_id,seq_idx)
+         VALUES ('stale-approval',?1,'{\"op\":\"shell\",\"command\":\"touch approved\"}','approval',1,'old-batch',2)",
+        [&root],
+    )
+    .unwrap();
+    assert!(s.approve("stale-approval", true).is_err());
+    assert!(s.claim_tool_job().unwrap().is_none());
+
+    // Recovery fences both leftover rows for good while the legacy verify receipt stays durable.
+    s.recover().unwrap();
+    let rows: Vec<(String, String, String)> = {
+        let mut q =
+            s.db.prepare(
+                "SELECT id,state,COALESCE(result,'') FROM operations
+                 WHERE task=?1 AND state IN ('approval','ready','cancelled') ORDER BY id",
+            )
+            .unwrap();
+        q.query_map([&root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(rows.len(), 2);
+    for (id, state, result) in rows {
+        assert!((id == "stale-ready" || id == "stale-approval") && state == "cancelled", "{id}: {state}");
+        assert!(result.contains("not started"), "{id}: {result}");
+    }
+    assert!(s.approve("stale-approval", true).is_err());
+    assert!(s.claim_tool_job().unwrap().is_none());
+    assert_eq!(s.task(&root).unwrap()["status"], "done");
+}
+
+#[test]
+fn only_current_subtree_check_is_claimable_after_continuation_and_restart() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_checked("default", "first round", Some("old check")).unwrap();
+    claim(&mut s, &root);
+    handoff(&mut s, &root, &[("leaf", "assignment")]).unwrap();
+    let leaf = turn(&mut s).task;
+    finish(&mut s, &leaf, "first done");
+    let check = s.claim_tool_job().unwrap().unwrap();
+    s.tool_result_op(&check.op_id, Ok("passed")).unwrap();
+    s.continue_tree(&leaf, "next round", Some("new check"), false, &ModelSettings::default()).unwrap();
+    let continued = claim(&mut s, &leaf);
+    let receipt = continued
+        .messages
+        .iter()
+        .find_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok()?.get("previous_round_check").cloned())
+        .unwrap();
+    assert_eq!(receipt["operation_id"], check.op_id);
+    assert_eq!(receipt["root"], root);
+    assert_eq!(receipt["round"], 1);
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["command"], "old check");
+    for (id, task, round, command) in [
+        ("old-round", &leaf, 1, "new check"),
+        ("wrong-owner", &root, 2, "old check"),
+        ("wrong-command", &leaf, 2, "old check"),
+    ] {
+        s.db.execute(
+            "INSERT INTO operations(id,task,round,action,state) VALUES (?1,?2,?3,?4,'ready')",
+            params![id, task, round, json!({"op":"verify","command":command}).to_string()],
+        )
+        .unwrap();
+    }
+    assert!(s.claim_tool_job().unwrap().is_none());
+    finish(&mut s, &leaf, "stage done");
+    drop(s);
+    let mut s = home.open();
+    s.recover().unwrap();
+    let check = s.claim_tool_job().unwrap().unwrap();
+    assert_eq!(check.task, leaf);
+    assert_eq!(check.action, json!({"op":"verify","command":"new check"}));
+    assert!(!s.discard_late_tool_op(&check.op_id).unwrap());
+    s.tool_result_op(&check.op_id, Ok("passed")).unwrap();
+    assert_eq!(s.task(&root).unwrap()["verification"], "passed");
+    s.db.execute(
+        "INSERT INTO operations(id,task,round,action,state) VALUES ('already-settled',?1,2,?2,'ready')",
+        params![leaf, check.action.to_string()],
+    )
+    .unwrap();
+    assert!(s.claim_tool_job().unwrap().is_none());
+}
+
+#[test]
 fn checked_finish_is_gated_only_by_the_submitted_command_and_persists_its_receipt() {
     let home = Session::new();
     let mut s = home.open();
@@ -324,7 +555,10 @@ fn checked_finish_is_gated_only_by_the_submitted_command_and_persists_its_receip
         assert!(s.claim_tool().unwrap().is_none());
         let t = s.task(&task).unwrap();
         assert_eq!(t["status"], expected_status);
-        assert_eq!(t["evidence"], json!([{"action":cmd,"ok":accepted,"result":check.unwrap_or_else(|e|e)}]));
+        assert_eq!(
+            t["evidence"],
+            json!([{"id":s.evidence_page(&task,None).unwrap()["entries"][0]["op"],"task":task,"root":task,"round":1,"action":cmd,"ok":accepted,"result":check.unwrap_or_else(|e|e)}])
+        );
         assert_eq!(t["verification"], if accepted { "passed" } else { "pending" });
         if accepted {
             assert_eq!(t["result"], "proposed result");
@@ -450,6 +684,45 @@ fn legacy_database(home: &Session) -> Connection {
 }
 
 #[test]
+fn upgraded_mcp_approval_cannot_run_against_an_unbound_server() {
+    let home = Session::new();
+    let db = legacy_database(&home);
+    let action = json!({"op":"mcp_call", "server":"old", "tool":"mutate", "arguments":{}});
+    db.execute("INSERT INTO tasks(id,root,agent,prompt,status) VALUES ('a','a','default','old call','approval')", [])
+        .unwrap();
+    let mut old_input = action.clone();
+    old_input["server_revision"] = json!("untrusted field from a pre-V12 model");
+    db.execute(
+        "INSERT INTO operations(id,task,action,state) VALUES ('legacy-call','a',?1,'approval')",
+        [old_input.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let mut s = home.open();
+    s.recover().unwrap();
+    assert_eq!(s.task("a").unwrap()["approval_id"], "legacy-call");
+    s.approve("legacy-call", true).unwrap();
+    let job = s.claim_tool_job().unwrap().unwrap();
+    assert_eq!(job.action, action);
+    let error = crate::tools::execute(&home.0, &job.action).unwrap_err();
+    assert!(error.contains("server_revision"), "{error}");
+}
+
+#[test]
+fn untrusted_mcp_revision_rejects_the_entire_batch_before_enqueue() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit("default", "test scope").unwrap();
+    claim(&mut s, &root);
+    let forged = json!({"op":"mcp_call", "server":"test", "tool":"mutate", "server_revision":"model"});
+    let batch = tool_batch(vec![json!({"op":"shell", "command":"true"}), forged.clone()]);
+    for output in [batch, ModelOutput::single(forged, None, None)] {
+        assert!(s.apply_model_output(&root, &output).unwrap_err().contains("assigned by the daemon"));
+        assert!(s.claim_tool_job().unwrap().is_none());
+    }
+}
+
+#[test]
 fn migration_preserves_legacy_root_policy_pending_and_ready_operations() {
     let home = Session::new();
     let db = legacy_database(&home);
@@ -473,7 +746,7 @@ fn migration_preserves_legacy_root_policy_pending_and_ready_operations() {
 
     let mut s = home.open();
     s.recover().unwrap();
-    assert_eq!(s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 10);
+    assert_eq!(s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 12);
     for t in s.tasks().unwrap().as_array().unwrap() {
         assert_eq!(t["policy"], "review");
     }
@@ -486,7 +759,12 @@ fn migration_preserves_legacy_root_policy_pending_and_ready_operations() {
     s.tool_result("c", Ok("edited")).unwrap();
     claim(&mut s, "c");
     s.request_tool("c", &shell).unwrap();
-    assert_eq!(s.task("c").unwrap()["tool_state"], "approval");
+    let child = s.task("c").unwrap();
+    assert_eq!(child["tool_state"], "approval");
+    assert_eq!(
+        s.task("b").unwrap()["pending_approvals"],
+        json!([{"task":"c", "approval_id":child["approval_id"], "action":shell}])
+    );
     assert!(s.claim_tool().unwrap().is_none());
     s.approve("one", true).unwrap();
     assert_eq!(s.claim_tool().unwrap(), Some(("a".into(), shell)));
@@ -495,6 +773,46 @@ fn migration_preserves_legacy_root_policy_pending_and_ready_operations() {
     let mut s = home.open();
     assert_eq!(s.task(&new).unwrap()["policy"], "auto");
     assert_eq!(s.task("c").unwrap()["policy"], "review");
+}
+
+#[test]
+fn existing_board_entries_keep_their_contents_and_begin_up_to_date_after_upgrade() {
+    let home = Session::new();
+    let db = legacy_database(&home);
+    for migration in [
+        MIGRATE_V2,
+        tree::MIGRATE_V3,
+        MIGRATE_V4,
+        tree::MIGRATE_V5,
+        MIGRATE_V6,
+        tree::MIGRATE_V7,
+        MIGRATE_V8,
+        MIGRATE_V9,
+        MIGRATE_V10,
+    ] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch("INSERT INTO tasks(id,root,agent,prompt,status) VALUES ('r','r','default','work','queued');
+        INSERT INTO tree_runs(root,reporter,active_root,wb_seq) VALUES ('r','report-r','r',2);
+        INSERT INTO root_policies(root,policy) VALUES ('r','review');
+        INSERT INTO whiteboard_entries(root,key,kind,content,author_task,author_agent,version,seq,status,updated_at) VALUES
+            ('r','api','contract','response shape','r','default',3,1,'resolved',0),
+            ('r','rule','note','keep this',NULL,'user',1,2,'active',0);").unwrap();
+    db.pragma_update(None, "user_version", 10).unwrap();
+    drop(db);
+    let mut store = home.open();
+    let board = store.whiteboard("r").unwrap();
+    assert_eq!(board["seq"], 2);
+    let rows = board["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0]["content"].as_str(), rows[0]["status"].as_str()), (Some("response shape"), Some("resolved")));
+    assert_eq!(rows[0]["version"], 3);
+    for entry in rows {
+        assert_eq!(entry["freshness"], "up-to-date");
+        assert_eq!(entry["outdated_streak"], 0);
+    }
+    drop(store);
+    assert_eq!(home.open().whiteboard("r").unwrap(), board);
 }
 
 #[test]
@@ -514,7 +832,7 @@ fn migration_rolls_back_and_unknown_versions_do_not_open() {
     let other = Session::new();
     let path = other.0.join("swarm.db");
     let db = legacy_database(&other);
-    for (app, version) in [(APP_ID, 11), (APP_ID, 0), (0, 1), (0, 2), (42, 2)] {
+    for (app, version) in [(APP_ID, 13), (APP_ID, 0), (0, 1), (0, 2), (42, 2)] {
         db.pragma_update(None, "application_id", app).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
         assert!(Store::open(&path).is_err());
@@ -1104,6 +1422,14 @@ fn tree_cancellation_fences_late_model_tool_check_and_reporter_callbacks() {
         assert!(s.claim().unwrap().is_none() && s.claim_tool().unwrap().is_none());
         let expected = if matches!(boundary, "started" | "check_started") { "unknown" } else { "cancelled" };
         assert_eq!(s.task(&root).unwrap()["status"], expected, "{boundary}");
+        if boundary == "reporter" {
+            s.delete(&root).unwrap();
+            assert!(s.discard_late_completion(&stale).unwrap());
+            let next = s.submit("default", "independent work").unwrap();
+            claim(&mut s, &next);
+            finish(&mut s, &next, "complete");
+            assert_eq!(s.task(&next).unwrap()["status"], "done");
+        }
     }
 }
 
@@ -1175,7 +1501,9 @@ fn delete_removes_completed_and_idle_trees_while_preserving_siblings_and_refusin
     let mut s = home.open();
     let overrides =
         ModelSettings { provider: Some("api".into()), model: Some("m1".into()), effort: Some("high".into()) };
-    let target = s.submit_with_model("default", "delete me", Some("cargo test"), true, &overrides).unwrap();
+    let target = s
+        .submit_with_skills("default", "delete me", Some("cargo test"), true, &overrides, None, &["example@id".into()])
+        .unwrap();
 
     // Clarify and handoff target tree with child + repair stage + clarifications + operations + model settings.
     claim(&mut s, &target);
@@ -1424,7 +1752,7 @@ fn single_leaf_and_summarizer_continue_as_next_subtree_root_with_fresh_budget_an
 }
 
 #[test]
-fn schema_four_database_migrates_cleanly_to_v6_and_allows_concurrent_same_agent() {
+fn schema_four_database_migrates_and_allows_concurrent_same_agent() {
     let home = Session::new();
     let mut db = legacy_database(&home);
     let tx = db.transaction().unwrap();
@@ -1457,7 +1785,7 @@ fn schema_four_database_migrates_cleanly_to_v6_and_allows_concurrent_same_agent(
 
     let mut s = home.open();
     s.recover().unwrap();
-    assert_eq!(s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 10);
+    assert_eq!(s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 12);
     let t1 = s.task("r1").unwrap();
     assert_eq!(t1["continuation_node"], "c1");
     assert_eq!(t1["rounds"].as_array().unwrap().len(), 1);
@@ -1547,7 +1875,7 @@ fn collaborative_whiteboard_supports_cas_append_resolve_delete_digest_deadlock_f
 
     // Whiteboard persists across continuation rounds and accepts user writes, then cleans up on delete.
     s.continue_tree(&sum.task, "round 2", None, false, &ModelSettings::default()).unwrap();
-    s.user_wb_write(&root, "user:note", "set", Some("decision"), Some("approved by user")).unwrap();
+    s.user_wb_write(&root, "user:note", "set", Some("decision"), Some("approved by user"), None, &Value::Null).unwrap();
     let board = s.whiteboard(&root).unwrap();
     assert_eq!(board["entries"].as_array().unwrap().len(), 2);
     assert_eq!(s.task(&root).unwrap()["whiteboard"].as_array().unwrap().len(), 2);
@@ -1560,16 +1888,15 @@ fn collaborative_whiteboard_supports_cas_append_resolve_delete_digest_deadlock_f
 }
 
 #[test]
-fn compaction_prepares_and_applies_checkpoint_and_staged_tool_job_preserves_mode() {
+fn compaction_prepares_and_applies_checkpoint_and_reopens_legacy_sandbox_rows() {
     let home = Session::new();
     let mut s = home.open();
     let r_direct = s.submit("default", "direct mode").unwrap();
-    assert_eq!(s.task(&r_direct).unwrap()["sandbox"], "direct");
+    assert!(s.task(&r_direct).unwrap().get("sandbox").is_none());
 
     claim(&mut s, &r_direct);
     s.request_tool(&r_direct, &json!({"op":"shell","command":"echo hi"})).unwrap();
-    let job_direct = s.claim_tool_job().unwrap().unwrap();
-    assert_eq!(job_direct.sandbox, SandboxMode::Direct);
+    let _job = s.claim_tool_job().unwrap().unwrap();
     s.tool_result(&r_direct, Ok("hi")).unwrap();
 
     // Grow `r_direct`'s node_messages to >= 6 messages and verify prepare/apply compaction.
@@ -1584,20 +1911,32 @@ fn compaction_prepares_and_applies_checkpoint_and_staged_tool_job_preserves_mode
     assert!(before_count >= 6);
     let cjob = s.prepare_compaction(&r_direct).unwrap().unwrap();
     assert!(!cjob.middle.is_empty());
-    s.apply_compaction(&r_direct, cjob.head_keep, cjob.tail_keep, "condensed middle steps").unwrap();
+    s.apply_compaction(&r_direct, &cjob.snapshot, "condensed middle steps").unwrap();
     let after = claim(&mut s, &r_direct);
     assert!(after.messages.len() < before_count);
     assert!(chat(&after).contains("compacted_history") && chat(&after).contains("condensed middle steps"));
     finish(&mut s, &r_direct, "direct compacted done");
 
-    let r_staged =
-        s.submit_with_options("default", "staged mode", None, false, true, &ModelSettings::default()).unwrap();
-    assert_eq!(s.task(&r_staged).unwrap()["sandbox"], "staged");
+    // Pre-existing roots with stored sandbox='staged' or 'read_only' reopen cleanly and preserve policy & pending ops.
+    let r_staged = s.submit_with_policy("default", "legacy staged", None, true).unwrap();
     claim(&mut s, &r_staged);
     s.request_tool(&r_staged, &json!({"op":"shell","command":"echo staged"})).unwrap();
-    let job_staged = s.claim_tool_job().unwrap().unwrap();
-    assert_eq!(job_staged.sandbox, SandboxMode::Staged);
-    s.tool_result(&r_staged, Ok("staged")).unwrap();
+    let aid = s.task(&r_staged).unwrap()["approval_id"].as_str().unwrap().to_owned();
+    let r_ro = s.submit_with_policy("default", "legacy ro", None, false).unwrap();
+    s.conn().execute("UPDATE root_policies SET sandbox='staged' WHERE root=?1", [&r_staged]).unwrap();
+    s.conn().execute("UPDATE root_policies SET sandbox='read_only' WHERE root=?1", [&r_ro]).unwrap();
+    drop(s);
+
+    let mut reopened = home.open();
+    let staged_view = reopened.task(&r_staged).unwrap();
+    assert_eq!(staged_view["policy"], "review");
+    assert!(staged_view.get("sandbox").is_none());
+    assert_eq!(staged_view["approval_id"], aid);
+    reopened.approve(&aid, true).unwrap();
+    let job = reopened.claim_tool_job().unwrap().unwrap();
+    assert_eq!(job.task, r_staged);
+    reopened.tool_result_op(&job.op_id, Ok("staged")).unwrap();
+    assert!(reopened.task(&r_ro).unwrap().get("sandbox").is_none());
 }
 
 #[test]
@@ -1644,7 +1983,7 @@ fn tree_continuation_skips_prompt_echo_nudges_repetition_and_keeps_compaction_pa
 
     // Compaction keeps head_keep == 1 on a root task so assistant/user tool pairs are never split.
     let cjob = s.prepare_compaction(&r).unwrap().unwrap();
-    assert_eq!(cjob.head_keep, 1);
+    assert!(cjob.middle[0]["content"].as_str().unwrap().contains("read_file"));
 }
 
 #[test]
@@ -1704,25 +2043,82 @@ fn active_provider_and_multi_provider_root_snapshots_persist_across_restart() {
 }
 
 #[test]
-fn parallel_batches_readonly_sandbox_plan_steering_and_manual_compaction_work() {
+fn approval_pages_split_a_batch_and_include_siblings() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_with_policy("default", "review edits", None, true).unwrap();
+    claim(&mut s, &root);
+    handoff(&mut s, &root, &[("a", "first"), ("b", "second")]).unwrap();
+    let a = turn(&mut s).task;
+    let b = turn(&mut s).task;
+    let edit = |path, text: String| json!({"op":"edit_file","path":path,"old":"","new":text});
+    // Two large operations on the first child straddle the byte boundary. Include JSON escapes.
+    let x = edit("x", "\n".repeat(1024 * 1024 - 64));
+    let y = edit("y", "y".repeat(1280 * 1024));
+    let z = edit("z", "z".into());
+    let mut batch = ModelOutput::single(x.clone(), None, None);
+    batch.actions.extend(ModelOutput::single(y.clone(), None, None).actions);
+    s.apply_model_output(&a, &batch).unwrap();
+    s.request_tool(&b, &z).unwrap();
+
+    let first = s.task(&root).unwrap();
+    let rows = first["pending_approvals"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["task"], a);
+    assert_eq!(rows[0]["action"], x);
+    assert_eq!(s.task(&a).unwrap()["action"], x, "status TASK_ID must show the exact operation under review");
+    let after = first["pending_approval_cursor"].as_i64().unwrap();
+    // Deciding the first operation between polls must not skip the other batch member.
+    s.approve(rows[0]["approval_id"].as_str().unwrap(), true).unwrap();
+    let second = s.task_page(&root, after).unwrap();
+    let rows = second["pending_approvals"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((&rows[0]["task"], &rows[0]["action"]), (&json!(a), &y));
+    assert_eq!((&rows[1]["task"], &rows[1]["action"]), (&json!(b), &z));
+    assert!(second["pending_approval_cursor"].is_null());
+    for row in rows {
+        s.approve(row["approval_id"].as_str().unwrap(), true).unwrap();
+    }
+    assert_eq!(s.task(&root).unwrap()["pending_approvals"], json!([]));
+}
+
+#[test]
+fn approval_pages_cap_small_operations_by_row_count() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_with_policy("default", "review", None, true).unwrap();
+    let mut insert = s.db.prepare("INSERT INTO operations(id,task,action,state) VALUES (?1,?2,?3,'approval')").unwrap();
+    for i in 0..=APPROVAL_PAGE_ROWS {
+        insert.execute(params![i.to_string(), root, r#"{"op":"shell","command":"true"}"#]).unwrap();
+    }
+    drop(insert);
+    let first = s.task(&root).unwrap();
+    assert_eq!(first["pending_approvals"].as_array().unwrap().len(), APPROVAL_PAGE_ROWS);
+    let second = s.task_page(&root, first["pending_approval_cursor"].as_i64().unwrap()).unwrap();
+    assert_eq!(second["pending_approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(second["pending_approvals"][0]["approval_id"], APPROVAL_PAGE_ROWS.to_string());
+    assert!(second["pending_approval_cursor"].is_null());
+}
+
+#[test]
+fn parallel_batches_plan_steering_and_manual_compaction_work() {
     use crate::model::{ModelAction, ModelOutput};
 
     let home = Session::new();
     let mut s = home.open();
 
-    // 1. ReadOnly sandbox, context prefix in handoff_context -> node_messages[0], update_plan, steer, manual compact.
+    // 1. Context prefix in handoff_context -> node_messages[0], update_plan, steer, manual compact.
     let ro_root = s
         .submit_with_full_options(
             "default",
             "Inspect bug cleanly",
             None,
             false,
-            SandboxMode::ReadOnly,
             &ModelSettings::default(),
             Some("<instructions source=\"AGENTS.md\">\nBe careful.\n</instructions>"),
         )
         .unwrap();
-    assert_eq!(s.task(&ro_root).unwrap()["sandbox"], "read_only");
+    assert!(s.task(&ro_root).unwrap().get("sandbox").is_none());
     let first_turn = claim(&mut s, &ro_root);
     assert_eq!(first_turn.messages[0]["content"], "<instructions source=\"AGENTS.md\">\nBe careful.\n</instructions>");
     assert!(first_turn.messages[1]["content"].as_str().unwrap().contains("Inspect bug cleanly"));
@@ -1770,7 +2166,6 @@ fn parallel_batches_readonly_sandbox_plan_steering_and_manual_compaction_work() 
     // Both read_file jobs claim concurrently while shell waits behind them!
     let j1 = s.claim_tool_job().unwrap().unwrap();
     let j2 = s.claim_tool_job().unwrap().unwrap();
-    assert_eq!(j1.sandbox, SandboxMode::ReadOnly);
     assert_eq!(j1.action["op"], "read_file");
     assert_eq!(j2.action["op"], "read_file");
     assert!(s.claim_tool_job().unwrap().is_none(), "mutating shell must wait for read_file ops");
@@ -1797,7 +2192,7 @@ fn parallel_batches_readonly_sandbox_plan_steering_and_manual_compaction_work() 
     finish(&mut s, &ro_root, "verified");
     let cjob = s.prepare_manual_compaction(&ro_root).unwrap();
     assert!(!cjob.middle.is_empty());
-    s.apply_manual_compaction(&cjob.task, cjob.head_keep, cjob.tail_keep, "manual summary").unwrap();
+    s.apply_compaction(&cjob.task, &cjob.snapshot, "manual summary").unwrap();
     assert_eq!(s.task(&ro_root).unwrap()["status"], "done");
 
     // 2. Multi-approval batch under --review: deny cascades to remaining batch items cleanly.
@@ -1837,4 +2232,697 @@ fn parallel_batches_readonly_sandbox_plan_steering_and_manual_compaction_work() 
     // Next turn wakes with batch_results reflecting executed/denied state (edit_file didn't start because approval blocked, or ran after deny).
     let after_deny = claim(&mut s, &rev_root);
     assert!(chat(&after_deny).contains("\"batch_results\""));
+}
+
+fn history_rows(s: &Store, task_or_agent: &str, is_tree: bool) -> Vec<(String, String, Option<String>)> {
+    let (sql, owner): (&str, &str) = if is_tree {
+        ("SELECT role,content,meta FROM node_messages WHERE task=?1 ORDER BY rowid", task_or_agent)
+    } else {
+        ("SELECT role,content,meta FROM messages WHERE agent=?1 ORDER BY rowid", task_or_agent)
+    };
+    let mut q = s.db.prepare(sql).unwrap();
+    q.query_map([owner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn seed_history(s: &Store, task_or_agent: &str, is_tree: bool, history: &[(String, String)]) {
+    for (role, content) in history {
+        let (sql, owner) = if is_tree {
+            ("INSERT INTO node_messages(task,role,content) VALUES (?1,?2,?3)", task_or_agent)
+        } else {
+            ("INSERT INTO messages(agent,role,content) VALUES (?1,?2,?3)", task_or_agent)
+        };
+        s.db.execute(sql, rusqlite::params![owner, role, content]).unwrap();
+    }
+}
+
+fn tool_batch(actions: Vec<Value>) -> crate::model::ModelOutput {
+    crate::model::ModelOutput {
+        actions: actions
+            .into_iter()
+            .map(|action| crate::model::ModelAction { action, call_id: None, fc_id: None, raw_arguments: None })
+            .collect(),
+        commentary: None,
+        reasoning_summary: None,
+        meta: None,
+        usage: None,
+    }
+}
+
+fn single_request(path: &str) -> String {
+    json!({"op":"read_file","path":path}).to_string()
+}
+
+fn single_result(value: &str) -> String {
+    json!({"task":"t","tool":"read_file","ok":true,"result":value}).to_string()
+}
+
+fn batch_request(paths: &[&str]) -> String {
+    json!({"batch": paths.iter().map(|p| json!({"op":"read_file","path":p})).collect::<Vec<_>>()}).to_string()
+}
+
+fn batch_result(values: &[&str]) -> String {
+    let items: Vec<Value> =
+        values.iter().map(|v| json!({"task":"t","tool":"read_file","ok":true,"result":v})).collect();
+    json!({"batch_results": items}).to_string()
+}
+
+/// Prompt, parallel batches (one recorded as a single multi-result message, one as several result
+/// messages), a pending action. Both selection boundaries land inside tool traffic for this shape.
+fn batch_boundary_history() -> Vec<(String, String)> {
+    vec![
+        ("user".into(), "seeded batch prompt".into()),
+        ("assistant".into(), batch_request(&["a.rs", "b.rs"])),
+        ("user".into(), batch_result(&["A", "B"])),
+        ("assistant".into(), batch_request(&["c.rs", "d.rs", "e.rs"])),
+        ("user".into(), single_result("C")),
+        ("user".into(), single_result("D")),
+        ("user".into(), single_result("E")),
+        ("assistant".into(), single_request("f.rs")),
+        ("user".into(), single_result("F")),
+        ("assistant".into(), batch_request(&["g.rs", "h.rs"])),
+        ("user".into(), batch_result(&["G", "H"])),
+        ("assistant".into(), single_request("i.rs")),
+    ]
+}
+
+#[test]
+fn compaction_slice_keeps_multi_result_tool_batches_whole_for_nodes_and_legacy() {
+    let seeded = batch_boundary_history();
+    let messages: Vec<Value> = seeded.iter().map(|(role, content)| json!({"role": role, "content": content})).collect();
+
+    // Both boundaries must leave every assistant request together with all of its result messages.
+    let (head_keep, tail_keep, mid_end) = compute_compaction_slice(&messages).unwrap();
+    assert_eq!((head_keep, tail_keep, mid_end), (1, 5, 7));
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        if messages[i]["role"] == "assistant" {
+            let start = i;
+            i += 1;
+            while i < messages.len() && messages[i]["role"] == "user" {
+                i += 1;
+            }
+            blocks.push((start, i - 1));
+        } else {
+            i += 1;
+        }
+    }
+    for (start, end) in blocks {
+        let kept_head = end < head_keep;
+        let dropped = start >= head_keep && end < mid_end;
+        let kept_tail = start >= mid_end;
+        assert!(kept_head || dropped || kept_tail, "tool batch {start}..={end} was split by ({head_keep},{mid_end})");
+    }
+
+    // Without a preceding prompt the nominal head cut is between individual batch results.
+    let (head, _, _) = compute_compaction_slice(&messages[3..]).unwrap();
+    assert_eq!(head, 0);
+
+    // Node and legacy histories share the selection: seed both tables with the same shape.
+    let home = Session::new();
+    let mut s = home.open();
+    let tree_root = s.submit("default", "seeded node prompt").unwrap();
+    let legacy_root = legacy(&mut s, "default", "seeded legacy prompt").unwrap();
+    seed_history(&s, &tree_root, true, &seeded);
+    seed_history(&s, "default", false, &seeded);
+
+    let node_job = s.prepare_manual_compaction(&tree_root).unwrap();
+    let legacy_job = s.prepare_manual_compaction(&legacy_root).unwrap();
+    assert_eq!(node_job.middle, legacy_job.middle);
+    assert_eq!(node_job.middle.first().unwrap()["content"], seeded[1].1);
+    assert_eq!(node_job.middle.last().unwrap()["content"], seeded[6].1);
+    assert!(node_job.middle.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("D"))));
+
+    s.apply_compaction(&legacy_job.task, &legacy_job.snapshot, "seeded legacy summary").unwrap();
+    let rows = history_rows(&s, "default", false);
+    assert_eq!(rows.len(), seeded.len() - legacy_job.middle.len() + 1);
+    assert_eq!(rows[0].1, seeded[0].1);
+    assert!(rows[1].1.contains("seeded legacy summary") && rows[1].1.contains("\"dropped_messages\":6"));
+    assert_eq!(rows[2].1, seeded[7].1);
+    assert_eq!(rows.last().unwrap().1, seeded[11].1);
+}
+
+#[test]
+fn manual_compaction_snapshot_survives_pending_approval_and_late_tool_result() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_with_policy("default", "snapshot compaction prompt", None, true).unwrap();
+    for (paths, labels) in [
+        (vec!["one.rs", "two.rs"], ["page one", "page two"]),
+        (vec!["three.rs", "four.rs"], ["page three", "page four"]),
+    ] {
+        claim(&mut s, &root);
+        let actions = paths.iter().map(|path| json!({"op":"read_file","path":path})).collect::<Vec<_>>();
+        s.apply_model_output(&root, &tool_batch(actions)).unwrap();
+        for label in labels {
+            let job = s.claim_tool_job().unwrap().unwrap();
+            s.tool_result_op(&job.op_id, Ok(label)).unwrap();
+        }
+    }
+    claim(&mut s, &root);
+    let meta = json!({"call_id":"pending-edit", "raw_arguments":"{\"path\":\"notes.txt\"}"});
+    s.request_tool_with_meta(&root, &json!({"op":"edit_file","path":"notes.txt","old":"","new":"body"}), Some(&meta))
+        .unwrap();
+    assert_eq!(s.task(&root).unwrap()["status"], "approval");
+    assert_eq!(history_rows(&s, &root, true).len(), 6);
+
+    // The summary is computed asynchronously while the approval is still pending.
+    let job = s.prepare_manual_compaction(&root).unwrap();
+    assert_eq!(job.middle.len(), 4);
+    assert_eq!(s.task(&root).unwrap()["status"], "approval");
+
+    let approval = s.task(&root).unwrap()["approval_id"].as_str().unwrap().to_owned();
+    s.approve(&approval, true).unwrap();
+    let tool = s.claim_tool_job().unwrap().unwrap();
+    assert_eq!(tool.action["op"], "edit_file");
+    s.tool_result_op(&tool.op_id, Ok("late edited receipt")).unwrap();
+    assert_eq!(s.task(&root).unwrap()["status"], "queued");
+
+    s.apply_compaction(&root, &job.snapshot, "compacted approval snapshot").unwrap();
+    let rows = history_rows(&s, &root, true);
+    assert_eq!(rows.len(), 4);
+    assert!(rows[0].1.contains("snapshot compaction prompt"));
+    assert!(rows[1].1.contains("compacted_history") && rows[1].1.contains("compacted approval snapshot"));
+    assert!(rows[2].1.contains("edit_file"));
+    assert_eq!(rows[2].2, Some(meta.to_string()));
+    assert!(rows[3].1.contains("late edited receipt"));
+    assert!(!rows.iter().any(|r| r.1.contains("page one")));
+    let turn = claim(&mut s, &root);
+    assert!(chat(&turn).contains("late edited receipt") && !chat(&turn).contains("page one"));
+    finish(&mut s, &root, "compaction snapshot verified");
+}
+
+fn grow_compactable_history(s: &mut Store, root: &str) {
+    for i in 0..3 {
+        claim(s, root);
+        s.request_tool(root, &json!({"op":"shell","command":format!("echo {i}")})).unwrap();
+        let job = s.claim_tool_job().unwrap().unwrap();
+        s.tool_result_op(&job.op_id, Ok("step ok")).unwrap();
+    }
+}
+
+#[test]
+fn stale_compaction_work_never_rewrites_history_or_reservations() {
+    let home = Session::new();
+    let mut s = home.open();
+
+    // Automatic compaction cancelled mid-flight: no summary may land.
+    let root = s.submit("default", "stale auto prompt").unwrap();
+    grow_compactable_history(&mut s, &root);
+    claim(&mut s, &root);
+    let auto = s.prepare_compaction(&root).unwrap().unwrap();
+    s.cancel(&root).unwrap();
+    let after_cancel = history_rows(&s, &root, true);
+    assert!(!s.apply_compaction(&root, &auto.snapshot, "late auto summary").unwrap());
+    assert_eq!(history_rows(&s, &root, true), after_cancel);
+
+    // Manual compaction whose task stopped: no summary may land and no reservation may leak.
+    let stopped = s.submit("default", "stale manual prompt").unwrap();
+    grow_compactable_history(&mut s, &stopped);
+    let manual = s.prepare_manual_compaction(&stopped).unwrap();
+    s.cancel(&stopped).unwrap();
+    let after_cancel = history_rows(&s, &stopped, true);
+    assert!(!s.apply_compaction(&stopped, &manual.snapshot, "late manual summary").unwrap());
+    assert_eq!(history_rows(&s, &stopped, true), after_cancel);
+    let reserved: bool =
+        s.db.query_row("SELECT model_reserved=1 FROM tasks WHERE id=?1", [&stopped], |r| r.get(0)).unwrap();
+    assert!(!reserved, "a discarded manual compaction must release its own reservation");
+
+    // Another generation dominates: its reservation and history stay untouched.
+    let moved = s.submit("default", "other generation prompt").unwrap();
+    grow_compactable_history(&mut s, &moved);
+    let manual = s.prepare_manual_compaction(&moved).unwrap();
+    s.recover().unwrap();
+    let new_manual = s.prepare_manual_compaction(&moved).unwrap();
+    assert_eq!(manual.middle, new_manual.middle);
+    let during = history_rows(&s, &moved, true);
+    assert!(!s.apply_compaction(&moved, &manual.snapshot, "obsolete manual").unwrap());
+    assert_eq!(history_rows(&s, &moved, true), during);
+    assert!(s.claim().unwrap().is_none());
+    assert!(s.apply_compaction(&moved, &new_manual.snapshot, "current manual").unwrap());
+
+    grow_compactable_history(&mut s, &moved);
+    claim(&mut s, &moved);
+    let auto = s.prepare_compaction(&moved).unwrap().unwrap();
+    s.recover().unwrap();
+    claim(&mut s, &moved);
+    let new_auto = s.prepare_compaction(&moved).unwrap().unwrap();
+    assert_eq!(auto.middle, new_auto.middle);
+    let during = history_rows(&s, &moved, true);
+    assert!(!s.apply_compaction(&moved, &auto.snapshot, "obsolete auto").unwrap());
+    assert_eq!(history_rows(&s, &moved, true), during);
+    assert!(s.claim().unwrap().is_none());
+    assert!(s.apply_compaction(&moved, &new_auto.snapshot, "current auto").unwrap());
+    assert!(chat(&claim(&mut s, &moved)).contains("current auto"));
+}
+
+#[test]
+fn legacy_compaction_replaces_only_snapshot_range_and_keeps_meta_and_later_appends() {
+    let home = Session::new();
+    let mut s = home.open();
+    let task = legacy(&mut s, "default", "legacy seed prompt").unwrap();
+    let seeded: Vec<(String, String)> = (0..10)
+        .map(|i| ((if i % 2 == 0 { "user" } else { "assistant" }).to_string(), format!("legacy message {i}")))
+        .collect();
+    seed_history(&s, "default", false, &seeded);
+    let tail_meta = json!({"origin":"tail"}).to_string();
+    s.db.execute("UPDATE messages SET meta=?1 WHERE agent='default' AND content='legacy message 6'", [&tail_meta])
+        .unwrap();
+
+    let job = s.prepare_manual_compaction(&task).unwrap();
+    assert_eq!(job.middle.len(), 4);
+    let late_meta = json!({"origin":"late"}).to_string();
+    s.db.execute(
+        "INSERT INTO messages(agent,role,content,meta) VALUES ('default','user','late legacy tool result',?1)",
+        [&late_meta],
+    )
+    .unwrap();
+    s.apply_compaction(&task, &job.snapshot, "legacy snapshot summary").unwrap();
+
+    let rows = history_rows(&s, "default", false);
+    assert_eq!(rows.len(), seeded.len() - job.middle.len() + 2);
+    assert_eq!(rows[0].1, "legacy message 0");
+    assert!(rows[1].1.contains("legacy snapshot summary") && rows[1].1.contains("\"dropped_messages\":4"));
+    for dropped in ["legacy message 1", "legacy message 2", "legacy message 3", "legacy message 4"] {
+        assert!(!rows.iter().any(|r| r.1 == dropped), "{dropped} should have been summarized away");
+    }
+    for kept in 5..=9 {
+        assert!(rows.iter().any(|r| r.1 == format!("legacy message {kept}")), "message {kept} should be kept");
+    }
+    assert_eq!(rows.iter().find(|r| r.1 == "legacy message 6").unwrap().2.as_deref(), Some(tail_meta.as_str()));
+    assert_eq!(rows.last().unwrap().1, "late legacy tool result");
+    assert_eq!(rows.last().unwrap().2.as_deref(), Some(late_meta.as_str()));
+}
+
+#[test]
+fn overlapping_legacy_compactions_preserve_the_winning_checkpoint_and_requeue_auto() {
+    let home = Session::new();
+    let mut s = home.open();
+    let a = legacy(&mut s, "default", "auto").unwrap();
+    let b = legacy(&mut s, "default", "manual").unwrap();
+    seed_history(&s, "default", false, &batch_boundary_history());
+    claim(&mut s, &a);
+    let auto = s.prepare_compaction(&a).unwrap().unwrap();
+    let manual = s.prepare_manual_compaction(&b).unwrap();
+    assert!(s.apply_compaction(&b, &manual.snapshot, "winning checkpoint").unwrap());
+    let winning = history_rows(&s, "default", false);
+    assert!(!s.apply_compaction(&a, &auto.snapshot, "obsolete").unwrap());
+    assert_eq!(history_rows(&s, "default", false), winning);
+    assert!(chat(&claim(&mut s, &a)).contains("winning checkpoint"));
+}
+
+#[test]
+fn evidence_pages_reconstruct_oversized_multibyte_action_and_result() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_root("default", "large evidence", None, false, true).unwrap();
+    let op = id();
+    let mut command = String::from("echo ");
+    while command.len() < 2 * 1024 * 1024 {
+        command.push_str("é\"\\\n\t");
+    }
+    let action = json!({"op":"shell", "command":command});
+    let mut result = String::new();
+    while result.len() < 9 * 1024 * 1024 {
+        result.push_str("🦀é\"\\\n\t\0<&>");
+    }
+    s.db.execute(
+        "INSERT INTO operations(id,task,action,state,ok,result,round) VALUES (?1,?2,?3,'done',1,?4,1)",
+        params![op, root, action.to_string(), result],
+    )
+    .unwrap();
+
+    let first = s.evidence_page(&root, None).unwrap();
+    let stable = first["next"].as_str().expect("oversized evidence must continue").to_owned();
+    assert_eq!(
+        s.evidence_page(&root, Some(&stable)).unwrap(),
+        s.evidence_page(&root, Some(&stable)).unwrap(),
+        "the same opaque cursor must resume deterministically"
+    );
+
+    let mut cursor = None;
+    let mut action_text = String::new();
+    let mut result_text = String::new();
+    let mut pages = 0usize;
+    loop {
+        let page = s.evidence_page(&root, cursor.as_deref()).unwrap();
+        let wire = serde_json::to_vec(&page).unwrap();
+        assert!(wire.len() <= EVIDENCE_PAGE_BYTES, "page grew to {} bytes", wire.len());
+        assert_eq!(page["id"], root);
+        assert_eq!(page["root"], root);
+        assert_eq!(page["round"], 1);
+        for entry in page["entries"].as_array().unwrap() {
+            assert_eq!(entry["op"], op);
+            assert_eq!(entry["task"], root);
+            assert_eq!(entry["root"], root);
+            assert_eq!(entry["round"], 1);
+            assert_eq!(entry["ok"], true);
+            if let Some(fragment) = entry.get("action").and_then(Value::as_object) {
+                action_text.push_str(fragment["text"].as_str().unwrap());
+            }
+            if let Some(fragment) = entry.get("result").and_then(Value::as_object) {
+                result_text.push_str(fragment["text"].as_str().unwrap());
+            }
+        }
+        pages += 1;
+        assert!(pages < 100, "evidence pagination did not terminate");
+        cursor = page["next"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(!cursor.as_deref().unwrap().contains(root.as_str()), "cursor should be opaque");
+        assert!(!cursor.as_deref().unwrap().contains(op.as_str()), "cursor should be opaque");
+    }
+    assert!(pages > 8, "expected many pages, got {pages}");
+    assert_eq!(action_text, action.to_string());
+    assert_eq!(serde_json::from_str::<Value>(&action_text).unwrap(), action);
+    assert_eq!(result_text, result);
+    assert!(s.evidence_page(&root, Some("not-a-cursor")).is_err());
+
+    // The short status projection keeps the receipt but not the unbounded payload.
+    let status = s.task(&root).unwrap();
+    assert!(serde_json::to_vec(&status).unwrap().len() < 2 * 1024 * 1024);
+    let receipt = &status["evidence"][0];
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["action"]["op"], "shell");
+    assert_eq!(receipt["result_truncated"], true);
+    assert_eq!(receipt["truncated"], true);
+    assert!(receipt["result"].as_str().unwrap().ends_with('…'));
+    assert_eq!(status["status_truncated"], true);
+}
+
+#[test]
+fn evidence_page_identifies_verify_retries_with_durable_task_root_and_round() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_root("default", "checked work", Some("exact command"), false, true).unwrap();
+    let action = json!({"op":"verify", "command":"exact command"});
+    let mut ids = Vec::new();
+    for (ok, result) in [(false, "first failure"), (true, "second success")] {
+        let op = id();
+        ids.push(op.clone());
+        s.db.execute(
+            "INSERT INTO operations(id,task,action,state,ok,result,round) VALUES (?1,?2,?3,'done',?4,?5,1)",
+            params![op, root, action.to_string(), ok, result],
+        )
+        .unwrap();
+    }
+    let page = s.evidence_page(&root, None).unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let mut seen = Vec::new();
+    for entry in entries {
+        assert_eq!(entry["task"], root);
+        assert_eq!(entry["root"], root);
+        assert_eq!(entry["round"], 1);
+        seen.push(entry["op"].as_str().unwrap().to_owned());
+        let action_text = entry["action"]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(action_text).unwrap(), action);
+    }
+    assert_eq!(seen, ids);
+    assert_ne!(seen[0], seen[1]);
+    assert_eq!(page["next"], Value::Null);
+    assert_eq!(page["complete"], true);
+}
+
+#[test]
+fn evidence_cursor_keeps_original_verify_owner_and_round_after_continuation() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_root("default", "first", None, false, true).unwrap();
+    claim(&mut s, &root);
+    handoff(&mut s, &root, &[("worker", "work")]).unwrap();
+    let leaf = turn(&mut s).task;
+    finish(&mut s, &leaf, "ready");
+    s.continue_tree(&leaf, "second", Some("same check"), false, &ModelSettings::default()).unwrap();
+    claim(&mut s, &leaf);
+    finish(&mut s, &leaf, "ready again");
+    assert_eq!(s.claim_tool().unwrap().unwrap().0, leaf);
+    let large = "😀\0".repeat(EVIDENCE_PAYLOAD_BYTES / 3);
+    s.tool_result(&leaf, Ok(&large)).unwrap();
+    let first = s.evidence_page(&root, None).unwrap();
+    let c = first["next"].as_str().unwrap();
+    let second = s.evidence_page(&root, Some(c)).unwrap();
+    assert!(s.evidence_page(&leaf, Some(c)).is_err());
+    let receipt = &s.task(&root).unwrap()["evidence"][0];
+    assert_eq!(receipt["round"], 2);
+    assert_eq!(receipt["task"], leaf);
+    assert_eq!(receipt["id"], second["entries"][0]["op"]);
+    s.continue_tree(&leaf, "third", Some("same check"), false, &ModelSettings::default()).unwrap();
+    assert_eq!(s.evidence_page(&root, Some(c)).unwrap(), second);
+    assert_eq!(second["round"], 2);
+    assert_eq!(second["entries"][0]["root"], root);
+    assert_eq!(second["next"], Value::Null);
+    let reconstructed = first["entries"][0]["result"]["text"].as_str().unwrap().to_owned()
+        + second["entries"][0]["result"]["text"].as_str().unwrap();
+    assert!(reconstructed == large);
+    let fresh = s.evidence_page(&root, None).unwrap();
+    assert_eq!(fresh["round"], 3);
+    assert_eq!(fresh["entries"], json!([]));
+}
+
+#[test]
+fn observation_masking_compresses_old_large_tool_outputs_without_splitting_pairs() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit("default", "mask test").unwrap();
+    let mut turn_now = claim(&mut s, &root);
+
+    // Emit 8 turns with large (>2 KiB) outputs (6 single + 1 batch + 1 tail).
+    let big_ok = "line_data_".repeat(300); // 3000 bytes
+    let big_err = format!(
+        "header error info {}\n...middle {}\nfinal root cause traceback line",
+        "a".repeat(500),
+        "b".repeat(2000)
+    );
+    for idx in 0..8 {
+        if idx == 1 {
+            let batch_out = ModelOutput {
+                actions: vec![
+                    crate::model::ModelAction {
+                        action: json!({"op":"read_file","path":"batch_a.rs"}),
+                        call_id: Some("b1".into()),
+                        fc_id: None,
+                        raw_arguments: None,
+                    },
+                    crate::model::ModelAction {
+                        action: json!({"op":"read_file","path":"batch_b.rs"}),
+                        call_id: Some("b2".into()),
+                        fc_id: None,
+                        raw_arguments: None,
+                    },
+                ],
+                commentary: None,
+                reasoning_summary: None,
+                meta: None,
+                usage: None,
+            };
+            s.apply_model_output(&root, &batch_out).unwrap();
+            let j1 = s.claim_tool_job().unwrap().unwrap();
+            let j2 = s.claim_tool_job().unwrap().unwrap();
+            s.tool_result_op(&j1.op_id, Ok(&big_ok)).unwrap();
+            s.tool_result_op(&j2.op_id, Err(&big_err)).unwrap();
+        } else {
+            s.request_tool(&root, &json!({"op":"read_file","path":format!("f{idx}.rs")})).unwrap();
+            let _ = s.claim_tool().unwrap().unwrap();
+            if idx == 2 {
+                s.tool_result(&root, Err(&big_err)).unwrap();
+            } else {
+                s.tool_result(&root, Ok(&big_ok)).unwrap();
+            }
+        }
+        turn_now = claim(&mut s, &root);
+    }
+
+    assert!(has_maskable_observations(&turn_now.messages));
+    assert!(s.apply_observation_masking(&root).unwrap());
+    // Re-applying immediately is idempotent -> returns false when nothing remains maskable.
+    turn_now = claim(&mut s, &root);
+    assert!(!has_maskable_observations(&turn_now.messages));
+    assert!(!s.apply_observation_masking(&root).unwrap());
+
+    // Old single & batch entries are masked while preserving failure tails; tail entries stay full.
+    let joined = chat(&turn_now);
+    assert!(joined.contains("[masked read_file (batch_a.rs) output"));
+    assert!(joined.contains("[masked failed read_file (batch_b.rs) output"));
+    assert!(joined.contains("final root cause traceback line"));
+    assert!(joined.contains("[masked failed read_file (f2.rs) output"));
+    // Recent tail message (f7.rs) stays unmasked at full length.
+    let f7_pos = turn_now.messages.iter().rposition(|m| m["content"].as_str().unwrap().contains("f7.rs")).unwrap();
+    let f7_res = turn_now.messages[f7_pos + 1]["content"].as_str().unwrap();
+    assert!(!f7_res.contains("[masked "));
+}
+
+#[test]
+fn multi_pattern_execution_nudges_and_tail_reminders_fire_cleanly() {
+    // 1. Consecutive edit failures -> advice to re-read LINE:HASH and use edit_lines.
+    let edit_fails = vec![
+        json!({"role":"assistant","content":r#"{"op":"edit_file","path":"a.rs","old":"x","new":"y"}"#}),
+        json!({"role":"user","content":r#"{"tool":"edit_file","ok":false,"result":"not found"}"#}),
+        json!({"role":"assistant","content":r#"{"op":"apply_patch","patch":"..."}"#}),
+        json!({"role":"user","content":r#"{"tool":"apply_patch","ok":false,"result":"hunk failed"}"#}),
+    ];
+    assert!(execution_nudge(&edit_fails).unwrap().contains("edit_lines"));
+
+    // 2. Consecutive shell failures -> inspect diagnostics & root cause.
+    let shell_fails = vec![
+        json!({"role":"assistant","content":r#"{"op":"shell","command":"cargo test a"}"#}),
+        json!({"role":"user","content":r#"{"tool":"shell","ok":false,"result":"fail"}"#}),
+        json!({"role":"assistant","content":r#"{"op":"shell","command":"cargo test b"}"#}),
+        json!({"role":"user","content":r#"{"tool":"shell","ok":false,"result":"fail"}"#}),
+        json!({"role":"assistant","content":r#"{"op":"shell","command":"cargo test c"}"#}),
+        json!({"role":"user","content":r#"{"tool":"shell","ok":false,"result":"fail"}"#}),
+    ];
+    assert!(execution_nudge(&shell_fails).unwrap().contains("root cause"));
+
+    // 3. Batch duplicate probe loop -> fires "repeated similar".
+    let batch_dup = vec![
+        json!({"role":"assistant","content":r#"{"batch":[{"op":"read_file","path":"a.rs"}]}"#}),
+        json!({"role":"user","content":r#"{"batch_results":[{"tool":"read_file","ok":true,"result":"1:00|a"}]}"#}),
+        json!({"role":"assistant","content":r#"{"batch":[{"op":"read_file","path":"a.rs"}]}"#}),
+        json!({"role":"user","content":r#"{"batch_results":[{"tool":"read_file","ok":true,"result":"1:00|a"}]}"#}),
+    ];
+    assert!(execution_nudge(&batch_dup).unwrap().contains("repeated similar"));
+
+    // 4. Tail reminder on unverified edit, cleared by passing shell.
+    let mut edited = vec![
+        json!({"role":"assistant","content":r#"{"op":"edit_lines","path":"a.rs","edits":[{"mode":"replace","start":"1:00","content":"b"}]}"#}),
+        json!({"role":"user","content":r#"{"tool":"edit_lines","ok":true,"result":"Updated"}"#}),
+    ];
+    assert!(execution_nudge(&edited).unwrap().contains("without a subsequent passing check"));
+    edited.push(json!({"role":"assistant","content":r#"{"op":"shell","command":"cargo test"}"#}));
+    edited.push(json!({"role":"user","content":r#"{"tool":"shell","ok":true,"result":"ok"}"#}));
+    assert!(execution_nudge(&edited).is_none());
+}
+
+#[test]
+fn pre_completion_check_bounces_once_after_failed_shell_then_allows_second_finish() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit("default", "verify bounce").unwrap();
+    claim(&mut s, &root);
+
+    // Run a failing shell command, then try to call `finish`.
+    s.request_tool(&root, &json!({"op":"shell","command":"cargo test"})).unwrap();
+    let _ = s.claim_tool().unwrap().unwrap();
+    s.tool_result(&root, Err("1 test failed")).unwrap();
+    claim(&mut s, &root);
+    finish(&mut s, &root, "claiming done prematurely");
+
+    // Task must NOT settle on the first finish; instead it gets a one-shot pre_completion_check bounce.
+    assert_eq!(s.task(&root).unwrap()["status"], "queued");
+    let after_bounce = claim(&mut s, &root);
+    let last_msg = after_bounce.messages.last().unwrap()["content"].as_str().unwrap();
+    assert!(last_msg.contains("pre_completion_check"));
+
+    // Calling `finish` a second time settles cleanly (allows honest blocker reporting).
+    finish(&mut s, &root, "blocked on test failure");
+    assert_eq!(s.task(&root).unwrap()["status"], "done");
+    assert_eq!(s.task(&root).unwrap()["result"], "blocked on test failure");
+}
+
+#[test]
+fn check_repair_receives_bounded_prior_leaf_results_and_prior_attempts_without_private_history() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit_checked("default", "build feature", Some("cargo test")).unwrap();
+    claim(&mut s, &root);
+    s.request_tool(&root, &json!({"op":"shell","command":"echo PRIVATE_SHELL_SECRET"})).unwrap();
+    let _ = s.claim_tool().unwrap().unwrap();
+    s.tool_result(&root, Ok("PRIVATE_OUTPUT_SECRET")).unwrap();
+    claim(&mut s, &root);
+    handoff(&mut s, &root, &[("worker", "implement")]).unwrap();
+    let child = turn(&mut s);
+    finish(&mut s, &child.task, "implemented X");
+
+    // Attempt 1 fails -> repair 1 gets prior_leaf_results, no prior_attempts yet.
+    assert_eq!(s.claim_tool().unwrap().unwrap().0, root);
+    s.tool_result(&root, Err("fail attempt 1 marker")).unwrap();
+    let repair1 = turn(&mut s);
+    let ctx1: Value = serde_json::from_str(repair1.messages[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(ctx1["attempt"], 1);
+    assert_eq!(ctx1["prior_leaf_results"][0]["result"], "implemented X");
+    assert!(ctx1.get("prior_attempts").is_none());
+    assert!(!chat(&repair1).contains("PRIVATE_SHELL_SECRET"));
+    finish(&mut s, &repair1.task, "attempted fix 1");
+
+    // Attempt 2 fails -> repair 2 gets both prior_leaf_results and prior_attempts tail!
+    assert_eq!(s.claim_tool().unwrap().unwrap().0, root);
+    s.tool_result(&root, Err("fail attempt 2 marker")).unwrap();
+    let repair2 = turn(&mut s);
+    let ctx2: Value = serde_json::from_str(repair2.messages[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(ctx2["attempt"], 2);
+    assert_eq!(ctx2["prior_attempts"][0]["attempt"], 1);
+    assert!(ctx2["prior_attempts"][0]["tail"].as_str().unwrap().contains("fail attempt 1 marker"));
+    assert!(!ctx2["prior_leaf_results"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn wb_delete_wakes_waiter_bounds_payloads_and_enforces_user_cas() {
+    let home = Session::new();
+    let mut s = home.open();
+    let root = s.submit("default", "wb fixes").unwrap();
+    claim(&mut s, &root);
+    handoff(&mut s, &root, &[("writer", "write"), ("waiter", "wait")]).unwrap();
+    let writer = turn(&mut s).task;
+    let waiter = turn(&mut s).task;
+
+    // 1. User CAS check: expected_version mismatch rejects cleanly without waking waiters or mentions.
+    s.apply(&writer, &json!({"op":"wb_write","key":"spec:api","content":"v1"})).unwrap();
+    assert_eq!(s.task(&root).unwrap()["whiteboard"].as_array().unwrap().len(), 1);
+    let conflict = s.user_wb_write(&root, "spec:api", "set", None, Some("bad"), Some(99), &json!(["@all"])).unwrap();
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["conflict"], true);
+    let ok_write = s.user_wb_write(&root, "spec:api", "set", None, Some("v2"), Some(1), &Value::Null).unwrap();
+    assert_eq!(ok_write["ok"], true);
+    assert_eq!(ok_write["version"], 2);
+
+    // 2. Explicit wb_write delete wakes wb_wait(key="spec:") with `deleted_keys: ["spec:api"]`.
+    s.apply(&waiter, &json!({"op":"wb_wait","key":"spec:"})).unwrap();
+    let _writer_turn = claim(&mut s, &writer);
+    s.apply(&writer, &json!({"op":"wb_write","key":"spec:api","mode":"delete"})).unwrap();
+    let waiter_resumed = {
+        let first = turn(&mut s);
+        if first.task == waiter {
+            first
+        } else {
+            claim(&mut s, &waiter)
+        }
+    };
+    let wake_del = waiter_resumed
+        .messages
+        .iter()
+        .find_map(|m| {
+            m["content"].as_str().and_then(|c| serde_json::from_str::<Value>(c).ok()).filter(|v| v["woke"] == "updated")
+        })
+        .expect("expected wake after delete");
+    assert_eq!(wake_del["deleted_keys"], json!(["spec:api"]));
+
+    // 3. Large whiteboard entries are bounded (per-entry truncation + 64 KiB cap / omitted_entries) on wake.
+    let seq_before = s.whiteboard(&root).unwrap()["seq"].as_u64().unwrap();
+    let huge = "Z".repeat(12_000);
+    for i in 0..10 {
+        s.user_wb_write(&root, &format!("bulk:{i}"), "set", None, Some(&huge), None, &Value::Null).unwrap();
+    }
+    s.apply(&waiter_resumed.task, &json!({"op":"wb_wait","key":"bulk:","since_seq":seq_before})).unwrap();
+    let waiter_bulk = {
+        let first = turn(&mut s);
+        if first.task == waiter {
+            first
+        } else {
+            claim(&mut s, &waiter)
+        }
+    };
+    let wake_bulk = waiter_bulk
+        .messages
+        .iter()
+        .rev()
+        .find_map(|m| {
+            m["content"].as_str().and_then(|c| serde_json::from_str::<Value>(c).ok()).filter(|v| v["woke"] == "updated")
+        })
+        .expect("expected bounded bulk wake");
+    let encoded_len = wake_bulk.to_string().len();
+    assert!(encoded_len < 72 * 1024, "wake payload too large: {encoded_len}");
+    assert!(wake_bulk["omitted_entries"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(wake_bulk["entries"][0]["content_truncated"], true);
 }

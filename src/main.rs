@@ -1,13 +1,13 @@
 mod cli;
 mod context;
 mod daemon;
+mod fs_util;
 mod mcp;
+mod mcp_binding;
 mod model;
-mod net;
 mod oauth;
 mod patch;
 mod protocol;
-mod sandbox;
 mod store;
 mod tools;
 mod tree_view;
@@ -19,7 +19,9 @@ type Result<T> = std::result::Result<T, String>;
 mod formal_tests;
 
 fn main() -> std::process::ExitCode {
-    match cli::run() {
+    let result = cli::run();
+    mcp::close_sessions();
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("teamagents: {error}");

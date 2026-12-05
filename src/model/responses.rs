@@ -2,9 +2,9 @@
 use super::{
     body_with_cache, checked_post_request, checked_request, decode_action, decode_tool_call_str,
     is_context_overflow_payload, is_local_host, is_quota_exceeded_payload, is_retryable_status, note_rate_limit,
-    pack_action_meta, read_stream_with_lines, retry_delay, send_with_redirects, validate_action_batch, wait_rate_limit,
-    AuthHeader, ModelAction, ModelError, ModelOutput, ModelSettings, StreamCallback, StreamEvent, UsageStats,
-    WireOptions, HTTP_MAX_ATTEMPTS, HTTP_RETRY_BASE, LIMIT, STREAM_LIMIT, TIMEOUT,
+    read_stream_with_lines, retry_delay, send_with_redirects, tool_output, wait_rate_limit, AuthHeader, ModelAction,
+    ModelError, ModelOutput, ModelSettings, StreamCallback, StreamEvent, TurnTools, UsageStats, WireOptions,
+    HTTP_MAX_ATTEMPTS, HTTP_RETRY_BASE, LIMIT, STREAM_LIMIT, TIMEOUT,
 };
 use crate::{protocol::TurnKind, Result};
 use serde::Deserialize;
@@ -198,7 +198,21 @@ pub(super) enum StreamDecodeErr {
     ProviderEvent { code: Option<String>, raw_json: String },
 }
 
-fn events(stream: &str, invalid_msg: &str) -> std::result::Result<(Vec<Event>, Option<Value>), StreamDecodeErr> {
+fn incomplete_error(kind: TurnKind) -> ModelError {
+    if kind == TurnKind::Reporter {
+        ModelError::Fatal("response incomplete; no action accepted".into())
+    } else {
+        ModelError::InvalidAction(
+            "model response truncated (response.incomplete) before completing an action; retry with a smaller edit or concise output".into(),
+        )
+    }
+}
+
+fn events(
+    stream: &str,
+    invalid_msg: &str,
+    kind: TurnKind,
+) -> std::result::Result<(Vec<Event>, Option<Value>), StreamDecodeErr> {
     let mut events = Vec::new();
     let mut raw_completed: Option<Value> = None;
     let mut data = String::new();
@@ -236,9 +250,7 @@ fn events(stream: &str, invalid_msg: &str) -> std::result::Result<(Vec<Event>, O
                             return Err(StreamDecodeErr::ProviderEvent { code, raw_json: data });
                         }
                         "response.incomplete" => {
-                            return Err(StreamDecodeErr::Model(ModelError::Fatal(
-                                "response incomplete; no action accepted".into(),
-                            )));
+                            return Err(StreamDecodeErr::Model(incomplete_error(kind)));
                         }
                         "response.completed" => {
                             raw_completed = serde_json::from_str::<Value>(&data)
@@ -337,26 +349,27 @@ fn finish_responses_tools<'a>(
     raw_response: Option<&Value>,
     reasoning: Vec<Value>,
     usage: Option<UsageStats>,
-    kind: TurnKind,
+    turn: TurnTools<'_>,
 ) -> std::result::Result<ModelOutput, ModelError> {
     let mut actions = Vec::with_capacity(tools.len());
     for (fc_id, call_id, name, args) in tools {
-        let action = decode_tool_call_str(name, args, kind)?;
-        actions.push(ModelAction {
-            action,
-            call_id: call_id.filter(|s| !s.is_empty()).map(str::to_owned),
-            fc_id: (!fc_id.is_empty()).then(|| fc_id.to_owned()),
-            raw_arguments: Some(args.to_owned()),
-        });
+        let action = decode_tool_call_str(name, args, turn)?;
+        actions.push((
+            name.to_owned(),
+            ModelAction {
+                action,
+                call_id: call_id.filter(|s| !s.is_empty()).map(str::to_owned),
+                fc_id: (!fc_id.is_empty()).then(|| fc_id.to_owned()),
+                raw_arguments: Some(args.to_owned()),
+            },
+        ));
     }
-    let actions = validate_action_batch(actions, kind)?;
     let mut extra = serde_json::Map::new();
     if !reasoning.is_empty() {
         extra.insert("reasoning".into(), Value::Array(reasoning));
     }
-    let meta = pack_action_meta(&actions, extra);
     let (commentary, reasoning_summary) = extract_commentary_and_reasoning_text(output, raw_response, true);
-    Ok(ModelOutput { actions, commentary, reasoning_summary, meta, usage })
+    Ok(tool_output(actions, turn.kind, extra, usage)?.with_text(commentary, reasoning_summary))
 }
 
 fn concat_texts(parts: &[&str]) -> std::result::Result<String, ModelError> {
@@ -373,20 +386,24 @@ fn concat_texts(parts: &[&str]) -> std::result::Result<String, ModelError> {
 
 pub(super) fn decode_sse(
     stream: &str,
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     text_only_msg: &str,
     invalid_msg: &str,
 ) -> std::result::Result<ModelOutput, StreamDecodeErr> {
+    let kind = turn.kind;
     let inv = || StreamDecodeErr::Model(ModelError::Fatal(invalid_msg.into()));
     let txt_err = || StreamDecodeErr::Model(ModelError::InvalidAction(text_only_msg.into()));
 
-    let (mut events, raw_completed) = events(stream, invalid_msg)?;
+    let (mut events, raw_completed) = events(stream, invalid_msg, kind)?;
     let terminal = events.pop().filter(|e| e.kind == "response.completed").ok_or_else(|| {
         StreamDecodeErr::Model(ModelError::Fatal("stream ended without response.completed; no action accepted".into()))
     })?;
     let completed = terminal.response.ok_or_else(inv)?;
     if terminal.response_id.is_some() && terminal.response_id != completed.id {
         return Err(inv());
+    }
+    if completed.status.as_deref() == Some("incomplete") && completed.error.is_none() {
+        return Err(StreamDecodeErr::Model(incomplete_error(kind)));
     }
     let selected = select_actions(&completed, kind).map_err(|e| match e {
         FinalActionErr::Invalid => inv(),
@@ -681,7 +698,7 @@ pub(super) fn decode_sse(
                 }
             }
             let pairs = tools.into_iter().map(|t| (t.fc_id, t.call_id, t.name, t.args)).collect();
-            finish_responses_tools(pairs, &completed.output, raw_completed.as_ref(), reasoning, usage, kind)
+            finish_responses_tools(pairs, &completed.output, raw_completed.as_ref(), reasoning, usage, turn)
                 .map_err(StreamDecodeErr::Model)
         }
         Reconcile::Msg { parts, remaining, saw_delta, .. } => {
@@ -696,7 +713,7 @@ pub(super) fn decode_sse(
             if !reasoning.is_empty() {
                 extra.insert("reasoning".into(), Value::Array(reasoning));
             }
-            let meta = pack_action_meta(&[], extra);
+            let meta = (!extra.is_empty()).then_some(Value::Object(extra));
             let (commentary, reasoning_summary) =
                 extract_commentary_and_reasoning_text(&completed.output, raw_completed.as_ref(), false);
             Ok(ModelOutput::single(action, meta, usage).with_text(commentary, reasoning_summary))
@@ -733,7 +750,8 @@ fn redacted_api_error(status: Option<u16>, code: Option<&str>, kind: TurnKind, k
     }
 }
 
-pub(super) fn decode_json_response(bytes: &[u8], kind: TurnKind) -> std::result::Result<ModelOutput, ModelError> {
+pub(super) fn decode_json_response(bytes: &[u8], turn: TurnTools<'_>) -> std::result::Result<ModelOutput, ModelError> {
+    let kind = turn.kind;
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| ModelError::Fatal(INVALID.into()))?;
     if let Some(error) = raw.get("error").filter(|e| !e.is_null()) {
         let code = error.get("code").and_then(Value::as_str);
@@ -751,6 +769,9 @@ pub(super) fn decode_json_response(bytes: &[u8], kind: TurnKind) -> std::result:
     let reasoning = extract_reasoning_items(&raw);
     let usage = parse_responses_usage(&raw);
     let response: Response = serde_json::from_value(raw.clone()).map_err(|_| ModelError::Fatal(INVALID.into()))?;
+    if response.status.as_deref() == Some("incomplete") && response.error.is_none() {
+        return Err(incomplete_error(kind));
+    }
     match select_actions(&response, kind).map_err(|e| match e {
         FinalActionErr::Invalid => ModelError::Fatal(INVALID.into()),
         FinalActionErr::TextOnly => ModelError::InvalidAction(TEXT_ONLY.into()),
@@ -764,7 +785,7 @@ pub(super) fn decode_json_response(bytes: &[u8], kind: TurnKind) -> std::result:
                 let args = item.arguments.as_deref().ok_or_else(|| ModelError::InvalidAction(TEXT_ONLY.into()))?;
                 pairs.push((item.id.as_str(), item.call_id.as_deref(), name, args));
             }
-            finish_responses_tools(pairs, &response.output, Some(&raw), reasoning, usage, kind)
+            finish_responses_tools(pairs, &response.output, Some(&raw), reasoning, usage, turn)
         }
         SelectedAction::FinalMessage(idx) => {
             let parts = response.output[idx].output_texts().map_err(|_| ModelError::InvalidAction(TEXT_ONLY.into()))?;
@@ -774,7 +795,7 @@ pub(super) fn decode_json_response(bytes: &[u8], kind: TurnKind) -> std::result:
             if !reasoning.is_empty() {
                 extra.insert("reasoning".into(), Value::Array(reasoning));
             }
-            let meta = pack_action_meta(&[], extra);
+            let meta = (!extra.is_empty()).then_some(Value::Object(extra));
             let (commentary, reasoning_summary) =
                 extract_commentary_and_reasoning_text(&response.output, Some(&raw), false);
             Ok(ModelOutput::single(action, meta, usage).with_text(commentary, reasoning_summary))
@@ -829,12 +850,13 @@ pub(super) fn emit_responses_stream_line(line: &str, on_stream: Option<StreamCal
 
 fn handle_outcome(
     outcome: std::result::Result<ureq::Response, ureq::Error>,
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     attempt: usize,
     retry_base: Duration,
     key_env: &str,
     on_stream: Option<StreamCallback<'_>>,
 ) -> std::result::Result<ModelOutput, RetryErr> {
+    let kind = turn.kind;
     let resp = match outcome {
         Ok(r) if (200..300).contains(&r.status()) => r,
         Ok(r) | Err(ureq::Error::Status(_, r)) => {
@@ -898,7 +920,7 @@ fn handle_outcome(
         let first = text.lines().find(|line| !line.is_empty()).unwrap_or("");
         let framed = ["event:", "data:", ":"].iter().any(|prefix| first.starts_with(prefix));
         if media.as_deref() == Some("text/event-stream") || (media.as_deref() != Some("text/html") && framed) {
-            return decode_sse(text, kind, TEXT_ONLY, INVALID).map_err(|err| match err {
+            return decode_sse(text, turn, TEXT_ONLY, INVALID).map_err(|err| match err {
                 StreamDecodeErr::Model(m) => RetryErr::Done(m),
                 StreamDecodeErr::ProviderEvent { code, raw_json } => {
                     if kind != TurnKind::Reporter
@@ -926,7 +948,7 @@ fn handle_outcome(
             });
         }
         if media.as_deref() == Some("application/json") || text.trim_start().starts_with('{') {
-            return decode_json_response(&raw, kind).map_err(RetryErr::Done);
+            return decode_json_response(&raw, turn).map_err(RetryErr::Done);
         }
     }
     Err(RetryErr::Done(ModelError::Fatal("Responses HTTP 200: expected event stream or JSON response".into())))
@@ -984,9 +1006,12 @@ fn record_context_windows(entries: &[Value]) {
     let cache = DISCOVERED_WINDOWS.get_or_init(Mutex::default);
     if let Ok(mut guard) = cache.lock() {
         for entry in entries {
-            if let (Some(id), Some(ctx)) =
-                (entry.get("id").and_then(Value::as_str), entry.get("context_window").and_then(Value::as_u64))
-            {
+            let ctx = entry
+                .get("context_window")
+                .or_else(|| entry.get("context_length"))
+                .or_else(|| entry.get("max_model_len"))
+                .and_then(Value::as_u64);
+            if let (Some(id), Some(ctx)) = (entry.get("id").and_then(Value::as_str), ctx) {
                 if ctx >= 1024 {
                     guard.windows.insert(id.to_ascii_lowercase(), ctx);
                 }
@@ -1037,7 +1062,7 @@ pub(super) fn transact_with_retry_for(
     key: Option<&str>,
     timeout: Duration,
     bytes: &[u8],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     retry_base: Duration,
     env_names: (&str, &str),
     on_stream: Option<StreamCallback<'_>>,
@@ -1054,7 +1079,7 @@ pub(super) fn transact_with_retry_for(
                 .set("Accept", "text/event-stream, application/json"))
         })
         .map_err(ModelError::Fatal)?;
-        match handle_outcome(outcome, kind, attempt, retry_base, key_env, on_stream) {
+        match handle_outcome(outcome, turn, attempt, retry_base, key_env, on_stream) {
             Ok(out) => return Ok(out),
             Err(RetryErr::Retryable(delay)) => thread::sleep(delay),
             Err(RetryErr::Done(err)) => return Err(err),
@@ -1072,7 +1097,16 @@ pub(super) fn transact_with_retry(
     kind: TurnKind,
     retry_base: Duration,
 ) -> std::result::Result<ModelOutput, ModelError> {
-    transact_with_retry_for(base, key, timeout, bytes, kind, retry_base, ("OPENAI_BASE_URL", "OPENAI_API_KEY"), None)
+    transact_with_retry_for(
+        base,
+        key,
+        timeout,
+        bytes,
+        kind.into(),
+        retry_base,
+        ("OPENAI_BASE_URL", "OPENAI_API_KEY"),
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1084,7 +1118,7 @@ pub(super) fn complete_for_provider(
     task: &str,
     cache_key: Option<&str>,
     history: &[Value],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     wire: WireOptions,
     url_env: &str,
     key_env: &str,
@@ -1094,9 +1128,9 @@ pub(super) fn complete_for_provider(
         .model
         .as_deref()
         .ok_or_else(|| ModelError::Fatal("set TEAMAGENTS_MODEL or select an API model with /model MODEL".into()))?;
-    let bytes = body_with_cache(model, settings.effort.as_deref(), agent, task, cache_key, history, kind, wire)
+    let bytes = body_with_cache(model, settings.effort.as_deref(), agent, task, cache_key, history, turn, wire)
         .map_err(ModelError::Fatal)?;
-    transact_with_retry_for(base, key, TIMEOUT, &bytes, kind, HTTP_RETRY_BASE, (url_env, key_env), on_stream)
+    transact_with_retry_for(base, key, TIMEOUT, &bytes, turn, HTTP_RETRY_BASE, (url_env, key_env), on_stream)
 }
 
 #[cfg(test)]
@@ -1150,14 +1184,14 @@ mod tests {
             json!({"type":"response.output_item.done","output_index":1,"item":msg("m2", Some("final_answer"), ACTION)}),
             json!({"type":"response.completed","response":{"id":"r1","status":"completed","output":[msg("m1", Some("commentary"), c_text), msg("m2", Some("final_answer"), ACTION)]}}),
         ]);
-        let parsed = decode_sse(&stream, TurnKind::Root, TEXT_ONLY, INVALID).ok().unwrap();
+        let parsed = decode_sse(&stream, TurnKind::Root.into(), TEXT_ONLY, INVALID).ok().unwrap();
         assert_eq!(parsed.primary_action(), &json!({"op":"finish","text":"ok"}));
 
         let commentary_only = frames(&[
             json!({"type":"response.completed","response":{"id":"r2","status":"completed","output":[msg("m1", Some("commentary"), "Thinking...")]}}),
         ]);
         assert!(matches!(
-            decode_sse(&commentary_only, TurnKind::Node, TEXT_ONLY, INVALID),
+            decode_sse(&commentary_only, TurnKind::Node.into(), TEXT_ONLY, INVALID),
             Err(StreamDecodeErr::Model(ModelError::InvalidAction(_)))
         ));
 
@@ -1177,7 +1211,7 @@ mod tests {
                 {"type":"function_call","id":"fc1","call_id":"call_1","name":"read_file","arguments":args,"status":"completed"}
             ]}}),
         ]);
-        let fc_out = decode_sse(&fc_stream, TurnKind::Node, TEXT_ONLY, INVALID).ok().unwrap();
+        let fc_out = decode_sse(&fc_stream, TurnKind::Node.into(), TEXT_ONLY, INVALID).ok().unwrap();
         assert_eq!(fc_out.primary_action(), &json!({"op":"read_file","path":"README.md","offset":1,"limit":50}));
         assert_eq!(fc_out.commentary.as_deref(), Some("Reading file"));
 
@@ -1187,11 +1221,11 @@ mod tests {
                 {"type":"function_call","id":"fc2","name":"finish","arguments":"{\"text\":\"x\"}","status":"completed"}
             ]}})]);
         assert!(matches!(
-            decode_sse(&multi_solo, TurnKind::Legacy, TEXT_ONLY, INVALID),
+            decode_sse(&multi_solo, TurnKind::Legacy.into(), TEXT_ONLY, INVALID),
             Err(StreamDecodeErr::Model(ModelError::InvalidAction(ref msg))) if msg.contains("exactly one tool call")
         ));
         assert!(matches!(
-            decode_sse(&multi_solo, TurnKind::Node, TEXT_ONLY, INVALID),
+            decode_sse(&multi_solo, TurnKind::Node.into(), TEXT_ONLY, INVALID),
             Err(StreamDecodeErr::Model(ModelError::InvalidAction(ref msg))) if msg.contains("solo control-flow")
         ));
 
@@ -1208,7 +1242,7 @@ mod tests {
                 {"type":"function_call","id":"fc_b","call_id":"c_b","name":"grep_files","arguments":r#"{"pattern":"main"}"#,"status":"completed"}
             ]}}),
         ]);
-        let batch_out = decode_sse(&parallel_stream, TurnKind::Node, TEXT_ONLY, INVALID).ok().unwrap();
+        let batch_out = decode_sse(&parallel_stream, TurnKind::Node.into(), TEXT_ONLY, INVALID).ok().unwrap();
         assert_eq!(batch_out.actions.len(), 2);
         assert_eq!(batch_out.actions[0].action, json!({"op":"read_file","path":"a.rs"}));
         assert_eq!(batch_out.actions[1].action, json!({"op":"grep_files","pattern":"main"}));
@@ -1308,7 +1342,7 @@ mod tests {
                 ]
             }}),
         ]);
-        let ds_out = decode_sse(&ds_stream, TurnKind::Node, TEXT_ONLY, INVALID).ok().unwrap();
+        let ds_out = decode_sse(&ds_stream, TurnKind::Node.into(), TEXT_ONLY, INVALID).ok().unwrap();
         assert_eq!(ds_out.primary_action(), &json!({"op":"members"}));
         assert_eq!(ds_out.reasoning_summary.as_deref(), Some("thinking deeply"));
         assert_eq!(ds_out.usage, Some(UsageStats { input_tokens: 512, cached_tokens: 384, output_tokens: 24 }));
@@ -1350,7 +1384,7 @@ mod tests {
                 ]
             }}),
         ]);
-        let ds_narrated_out = decode_sse(&ds_narrated, TurnKind::Node, TEXT_ONLY, INVALID).ok().unwrap();
+        let ds_narrated_out = decode_sse(&ds_narrated, TurnKind::Node.into(), TEXT_ONLY, INVALID).ok().unwrap();
         assert_eq!(ds_narrated_out.primary_action(), &json!({"op":"members"}));
         assert_eq!(ds_narrated_out.commentary.as_deref(), Some("Inspecting file."));
         assert_eq!(
@@ -1378,5 +1412,37 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err_c, ModelError::NeedsCompaction(_)));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn incomplete_responses_are_recoverable_on_workers_and_context_fields_parse() {
+        let incomplete_sse = frames(&[
+            json!({"type":"response.created","response":{"id":"r_inc","status":"in_progress","output":[]}}),
+            json!({"type":"response.incomplete"}),
+        ]);
+        assert!(matches!(
+            decode_sse(&incomplete_sse, TurnKind::Node.into(), TEXT_ONLY, INVALID),
+            Err(StreamDecodeErr::Model(ModelError::InvalidAction(_)))
+        ));
+        assert!(matches!(
+            decode_sse(&incomplete_sse, TurnKind::Reporter.into(), TEXT_ONLY, INVALID),
+            Err(StreamDecodeErr::Model(ModelError::Fatal(_)))
+        ));
+        let incomplete_json = json!({"id":"r_inc_j","status":"incomplete","output":[]}).to_string();
+        assert!(matches!(
+            decode_json_response(incomplete_json.as_bytes(), TurnKind::Node.into()),
+            Err(ModelError::InvalidAction(_))
+        ));
+        assert!(matches!(
+            decode_json_response(incomplete_json.as_bytes(), TurnKind::Reporter.into()),
+            Err(ModelError::Fatal(_))
+        ));
+
+        record_context_windows(&[
+            json!({"id":"m-ctx-len","context_length":262_144}),
+            json!({"id":"m-max-len","max_model_len":131_072}),
+        ]);
+        assert_eq!(cached_context_window("m-ctx-len"), Some(262_144));
+        assert_eq!(cached_context_window("m-max-len"), Some(131_072));
     }
 }

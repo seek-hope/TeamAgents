@@ -1,15 +1,15 @@
 //! Deterministic TUI state machine, complementary key/slash bindings, and exact `HitMap` dispatch.
 use crate::{
-    cli::{format_provider_list_lines, parse_provider_add_tokens},
+    cli::{format_provider_list_lines, parse_provider_add_tokens, parse_wb_slash},
+    context::SkillEntry,
     daemon,
     model::CustomProviderSpec,
     protocol::{
-        preview, sanitize_inline, Member, ModelConfig, ProviderSummary, QuestionTracker, StageKind, TaskRecord,
-        TaskStatus, TrackerNotice,
+        preview, sanitize_inline, ActionPreview, Member, ModelConfig, ProviderSummary, QuestionTracker, StageKind,
+        TaskRecord, TaskStatus, TrackerNotice, WhiteboardWrite,
     },
-    sandbox::SandboxMode,
     tui::{
-        input::{active_at_mention, matching_commands, matching_files, TextInput},
+        input::{active_mention_token, matching_commands, matching_files, TextInput},
         theme::Palette,
     },
 };
@@ -109,6 +109,8 @@ pub(crate) enum Overlay {
         initial_provider: String,
         model_input: TextInput,
         effort_idx: usize,
+        model_edited: bool,
+        effort_edited: bool,
         catalog: CatalogState,
         selected_catalog: Option<usize>,
         field: ModelField,
@@ -118,6 +120,14 @@ pub(crate) enum Overlay {
     },
     Agents {
         selected: usize,
+    },
+    Skills {
+        selected: usize,
+    },
+    ApprovalDetail {
+        approval_id: String,
+        result: Option<crate::Result<String>>,
+        scroll: usize,
     },
     TextView {
         title: String,
@@ -149,15 +159,17 @@ pub(crate) struct ArmedDelete {
 pub(crate) enum UiCommand {
     RefreshAll,
     FetchDetail(String),
-    Submit { agent: String, text: String, review: bool, sandbox: SandboxMode, check: Option<String> },
-    Continue { id: String, text: String, review: bool, sandbox: SandboxMode, check: Option<String> },
+    Submit { agent: String, text: String, review: bool, check: Option<String> },
+    Continue { id: String, text: String, review: bool, check: Option<String> },
     Review { agent: String, review: bool, base: Option<String>, check: Option<String> },
     Steer { id: String, text: String },
     Compact(String),
     LoadDiff { base: Option<String> },
     LoadSkills,
     LoadMcp,
-    WbWrite { root_id: String, key: String, mode: String, kind: Option<String>, content: Option<String> },
+    ManageMcp(String),
+    InspectApproval { task: String, approval_id: String },
+    WbWrite { root_id: String, write: WhiteboardWrite },
     Answer { root_id: String, text: String },
     Approve { approval_id: String, allow: bool },
     Cancel(String),
@@ -184,7 +196,15 @@ pub(crate) enum BackendEvent {
         provider: Option<String>,
         result: std::result::Result<Vec<String>, String>,
     },
+    ApprovalLoaded {
+        approval_id: String,
+        result: crate::Result<String>,
+    },
     FilesLoaded(Vec<String>),
+    SkillsLoaded {
+        skills: Vec<SkillEntry>,
+        open: bool,
+    },
     TextOverlay {
         title: String,
         lines: Vec<String>,
@@ -251,6 +271,7 @@ pub(crate) enum HitTarget {
     ModalSurface,
     ModalClose,
     ModalApprovalRow(usize),
+    InspectApproval(String),
     ModalApprove(String),
     ModalDeny(String),
     ModalModelField(ModelField),
@@ -260,6 +281,7 @@ pub(crate) enum HitTarget {
     ModalModelSave,
     ModalCheckSave,
     ModalAgentRow(usize),
+    ModalSkillRow(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -297,7 +319,6 @@ pub(crate) struct AppState {
     pub workspace_name: String,
     pub agent: String,
     pub review_mode: bool,
-    pub sandbox_mode: SandboxMode,
     pub armed_check: Option<String>,
     pub model: Option<ModelConfig>,
     pub providers: Vec<ProviderSummary>,
@@ -309,6 +330,7 @@ pub(crate) struct AppState {
     pub tasks: Vec<TaskRecord>,
     pub members: Vec<Member>,
     pub workspace_files: Vec<String>,
+    pub skills: Vec<SkillEntry>,
     pub collapsed_roots: HashSet<String>,
     pub tree_rows: Vec<TreeRow>,
     pub selected_task_id: Option<String>,
@@ -339,12 +361,11 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
-    pub fn new(workspace_name: String, agent: String, review_mode: bool, sandbox_mode: SandboxMode) -> Self {
+    pub fn new(workspace_name: String, agent: String, review_mode: bool) -> Self {
         let mut state = Self {
             workspace_name,
             agent: agent.clone(),
             review_mode,
-            sandbox_mode,
             armed_check: None,
             model: None,
             providers: Vec::new(),
@@ -356,6 +377,7 @@ impl AppState {
             tasks: Vec::new(),
             members: Vec::new(),
             workspace_files: Vec::new(),
+            skills: Vec::new(),
             collapsed_roots: HashSet::new(),
             tree_rows: Vec::new(),
             selected_task_id: None,
@@ -385,20 +407,41 @@ impl AppState {
             should_quit: false,
         };
         let mode = if review_mode { "review" } else { "unattended" };
-        state.push_event(EventLevel::Info, format!("Session ready with @{agent} ({mode}, {}).", sandbox_mode.as_str()));
+        state.push_event(EventLevel::Info, format!("Session ready with @{agent} ({mode})."));
         state
     }
 
     pub fn active_mention(&self) -> Option<(usize, usize, &str, Vec<&str>)> {
-        if self.workspace_files.is_empty() {
+        let text = self.input.as_str();
+        if let Some((start, end, query)) = active_mention_token(text, self.input.cursor(), '$') {
+            let query_lower = query.to_ascii_lowercase();
+            let matches: Vec<_> = self
+                .skills
+                .iter()
+                .filter(|s| s.id.to_ascii_lowercase().contains(&query_lower))
+                .take(9)
+                .map(|s| s.id.as_str())
+                .collect();
+            return (!matches.is_empty()).then_some((start, end, query, matches));
+        }
+        let (start, end, query) = active_mention_token(text, self.input.cursor(), '@')?;
+        let mut prefix = self.input.as_str()[..start].split_whitespace();
+        if prefix.next() == Some("/wb") && prefix.next_back() == Some("--mention") {
             return None;
         }
-        let (start, end, query) = active_at_mention(self.input.as_str(), self.input.cursor())?;
         let matches = matching_files(query, &self.workspace_files, 9);
         if matches.is_empty() {
             return None;
         }
         Some((start, end, query, matches))
+    }
+
+    fn pick_skill(&mut self, idx: usize) {
+        if let Some(skill) = self.skills.get(idx) {
+            self.input.insert_str(&format!("${} ", skill.id));
+            self.focus = Focus::Composer;
+        }
+        self.overlay = Overlay::None;
     }
 
     fn accept_mention_at(&mut self, idx: usize) -> bool {
@@ -408,7 +451,8 @@ impl AppState {
         let Some(picked) = matches.get(idx % matches.len()).copied().map(str::to_owned) else {
             return false;
         };
-        self.input.replace_range(start, end, &format!("@{picked} "));
+        let marker = &self.input.as_str()[start..start + 1];
+        self.input.replace_range(start, end, &format!("{marker}{picked} "));
         self.mention_idx = 0;
         true
     }
@@ -620,6 +664,19 @@ impl AppState {
                     }
                 }
             }
+            BackendEvent::SkillsLoaded { skills, open } => {
+                self.skills = skills.into_iter().filter(|s| !s.id.is_empty()).collect();
+                if open {
+                    self.overlay = Overlay::Skills { selected: 0 };
+                }
+            }
+            BackendEvent::ApprovalLoaded { approval_id, result } => {
+                if let Overlay::ApprovalDetail { approval_id: visible, result: target, .. } = &mut self.overlay {
+                    if *visible == approval_id {
+                        *target = Some(result);
+                    }
+                }
+            }
             BackendEvent::FilesLoaded(files) => {
                 self.workspace_files = files;
                 self.mention_idx = 0;
@@ -735,7 +792,12 @@ impl AppState {
 
     pub fn handle_paste(&mut self, text: &str) {
         match &mut self.overlay {
-            Overlay::Model { model_input, field: ModelField::ModelInput, .. } => model_input.insert_str(text),
+            Overlay::Model { model_input, model_edited, field: ModelField::ModelInput, .. } => {
+                if !text.is_empty() {
+                    model_input.insert_str(text);
+                    *model_edited = true;
+                }
+            }
             Overlay::Check { input } => input.insert_str(text),
             Overlay::None if self.focus == Focus::Composer => {
                 self.input.insert_str(text);
@@ -765,11 +827,11 @@ impl AppState {
                             *selected = idx;
                         }
                     }
+                    HitTarget::InspectApproval(approval_id) => {
+                        cmds.extend(self.inspect_approval(&approval_id));
+                    }
                     HitTarget::ModalApprove(approval_id) => {
-                        if self.pending_approvals().len() <= 1 {
-                            self.overlay = Overlay::None;
-                        }
-                        cmds.push(UiCommand::Approve { approval_id, allow: true });
+                        cmds.extend(self.authorize(approval_id));
                     }
                     HitTarget::ModalDeny(approval_id) => {
                         if self.pending_approvals().len() <= 1 {
@@ -786,8 +848,12 @@ impl AppState {
                         cmds.extend(self.select_modal_provider(idx, true));
                     }
                     HitTarget::ModalEffortOption(idx) => {
-                        if let Overlay::Model { effort_idx, field, .. } = &mut self.overlay {
-                            *effort_idx = idx.min(EFFORT_OPTIONS.len() - 1);
+                        if let Overlay::Model { effort_idx, effort_edited, field, .. } = &mut self.overlay {
+                            let next = idx.min(EFFORT_OPTIONS.len() - 1);
+                            if next != *effort_idx {
+                                *effort_edited = true;
+                            }
+                            *effort_idx = next;
                             *field = ModelField::EffortBar;
                         }
                     }
@@ -796,6 +862,7 @@ impl AppState {
                             catalog: CatalogState::Loaded(list),
                             selected_catalog,
                             model_input,
+                            model_edited,
                             field,
                             ..
                         } = &mut self.overlay
@@ -803,12 +870,14 @@ impl AppState {
                             if let Some(m) = list.get(idx) {
                                 *selected_catalog = Some(idx);
                                 model_input.set_text(m);
+                                *model_edited = true;
                                 *field = ModelField::CatalogList;
                             }
                         }
                     }
                     HitTarget::ModalModelSave => cmds.extend(self.commit_model_modal()),
                     HitTarget::ModalCheckSave => self.commit_check_modal(),
+                    HitTarget::ModalSkillRow(idx) => self.pick_skill(idx),
                     HitTarget::ModalAgentRow(idx) => {
                         if let Some(m) = self.members.get(idx) {
                             let name = m.name.clone();
@@ -869,7 +938,7 @@ impl AppState {
                         self.focus = Focus::Composer;
                     }
                     HitTarget::InlineApprove(approval_id) => {
-                        cmds.push(UiCommand::Approve { approval_id, allow: true });
+                        cmds.extend(self.authorize(approval_id));
                     }
                     HitTarget::InlineDeny(approval_id) => {
                         cmds.push(UiCommand::Approve { approval_id, allow: false });
@@ -1056,6 +1125,8 @@ impl AppState {
             initial_provider: initial_provider.clone(),
             model_input,
             effort_idx,
+            model_edited: false,
+            effort_edited: false,
             catalog: if should_load { CatalogState::Loading } else { CatalogState::Idle },
             selected_catalog: None,
             field: if focus_provider { ModelField::ProviderBar } else { ModelField::ModelInput },
@@ -1073,6 +1144,8 @@ impl AppState {
             provider_idx,
             initial_provider,
             model_input,
+            model_edited,
+            effort_edited,
             catalog,
             selected_catalog,
             field,
@@ -1088,6 +1161,8 @@ impl AppState {
             return Vec::new();
         }
         *provider_idx = new_idx;
+        *model_edited = false;
+        *effort_edited = false;
         let chosen = &providers[new_idx];
         if chosen.name == *initial_provider {
             model_input.set_text(self.model.as_ref().and_then(|c| c.model.as_deref()).unwrap_or(""));
@@ -1105,18 +1180,34 @@ impl AppState {
     }
 
     fn commit_model_modal(&mut self) -> Vec<UiCommand> {
-        let Overlay::Model { providers, provider_idx, initial_provider, model_input, effort_idx, .. } = &self.overlay
+        let Overlay::Model {
+            providers,
+            provider_idx,
+            initial_provider,
+            model_input,
+            effort_idx,
+            model_edited,
+            effort_edited,
+            ..
+        } = &self.overlay
         else {
             return Vec::new();
         };
         let selected_provider = providers.get(*provider_idx).map(|p| p.name.as_str()).unwrap_or(initial_provider);
-        let provider_arg = (selected_provider != *initial_provider).then(|| Some(selected_provider.to_owned()));
+        let switched = selected_provider != *initial_provider;
+        let provider_arg = switched.then(|| Some(selected_provider.to_owned()));
         let m = model_input.as_str().trim();
         let model_arg = if m.is_empty() { None } else { Some(m.to_owned()) };
         let e = EFFORT_OPTIONS[*effort_idx];
         let effort_arg = if e == "default" { None } else { Some(e.to_owned()) };
+        let (model, effort) = if switched {
+            // Preserve target provider's saved model_overrides unless the user explicitly changed them.
+            (model_edited.then_some(model_arg), effort_edited.then_some(effort_arg))
+        } else {
+            (Some(model_arg), Some(effort_arg))
+        };
         self.overlay = Overlay::None;
-        vec![UiCommand::SetModel { provider: provider_arg, model: Some(model_arg), effort: Some(effort_arg) }]
+        vec![UiCommand::SetModel { provider: provider_arg, model, effort }]
     }
 
     fn open_agents_modal(&mut self) {
@@ -1162,7 +1253,6 @@ impl AppState {
             format!("Target:      @{}", self.agent),
             format!("Model:       {model_lbl}"),
             format!("Policy:      {}", if self.review_mode { "review" } else { "auto" }),
-            format!("Sandbox:     {}", self.sandbox_mode.as_str()),
             format!("Check:       {}", self.armed_check.as_deref().unwrap_or("none")),
             format!("Files:       {} indexed workspace path(s)", self.workspace_files.len()),
         ];
@@ -1175,9 +1265,6 @@ impl AppState {
                 root.round.unwrap_or(1),
                 root.turns_used.unwrap_or(0)
             ));
-            if let Some(sb) = &root.sandbox {
-                lines.push(format!("Root sandbox:  {sb}"));
-            }
             if root.pending_steerings > 0 {
                 lines.push(format!("Steerings:     {} queued", root.pending_steerings));
             }
@@ -1225,13 +1312,8 @@ impl AppState {
                         *selected = (idx + 1).min(pending_ids.len() - 1);
                         Vec::new()
                     }
-                    KeyCode::Char('a') | KeyCode::Enter => {
-                        let approval_id = pending_ids[idx].1.clone();
-                        if pending_ids.len() <= 1 {
-                            self.overlay = Overlay::None;
-                        }
-                        vec![UiCommand::Approve { approval_id, allow: true }]
-                    }
+                    KeyCode::Char('i') => self.inspect_approval(&pending_ids[idx].1),
+                    KeyCode::Char('a') | KeyCode::Enter => self.authorize(pending_ids[idx].1.clone()),
                     KeyCode::Char('d') => {
                         let approval_id = pending_ids[idx].1.clone();
                         if pending_ids.len() <= 1 {
@@ -1247,6 +1329,8 @@ impl AppState {
                 provider_idx,
                 model_input,
                 effort_idx,
+                model_edited,
+                effort_edited,
                 catalog,
                 selected_catalog,
                 field,
@@ -1288,6 +1372,7 @@ impl AppState {
                             };
                             *selected_catalog = Some(next);
                             model_input.set_text(&list[next]);
+                            *model_edited = true;
                         }
                     }
                     Vec::new()
@@ -1301,23 +1386,43 @@ impl AppState {
                     self.select_modal_provider(next, false)
                 }
                 KeyCode::Left if *field == ModelField::EffortBar => {
-                    *effort_idx = effort_idx.saturating_sub(1);
+                    let next = effort_idx.saturating_sub(1);
+                    if next != *effort_idx {
+                        *effort_edited = true;
+                    }
+                    *effort_idx = next;
                     Vec::new()
                 }
                 KeyCode::Right if *field == ModelField::EffortBar => {
-                    *effort_idx = (*effort_idx + 1).min(EFFORT_OPTIONS.len() - 1);
+                    let next = (*effort_idx + 1).min(EFFORT_OPTIONS.len() - 1);
+                    if next != *effort_idx {
+                        *effort_edited = true;
+                    }
+                    *effort_idx = next;
                     Vec::new()
                 }
                 _ if *field == ModelField::ModelInput => {
+                    let before = model_input.as_str().to_owned();
                     edit_text_input(model_input, key, ctrl);
+                    if model_input.as_str() != before {
+                        *model_edited = true;
+                    }
                     Vec::new()
                 }
                 KeyCode::Char('h') if *field == ModelField::EffortBar => {
-                    *effort_idx = effort_idx.saturating_sub(1);
+                    let next = effort_idx.saturating_sub(1);
+                    if next != *effort_idx {
+                        *effort_edited = true;
+                    }
+                    *effort_idx = next;
                     Vec::new()
                 }
                 KeyCode::Char('l') if *field == ModelField::EffortBar => {
-                    *effort_idx = (*effort_idx + 1).min(EFFORT_OPTIONS.len() - 1);
+                    let next = (*effort_idx + 1).min(EFFORT_OPTIONS.len() - 1);
+                    if next != *effort_idx {
+                        *effort_edited = true;
+                    }
+                    *effort_idx = next;
                     Vec::new()
                 }
                 _ => Vec::new(),
@@ -1348,6 +1453,46 @@ impl AppState {
                     KeyCode::Char('d') if ctrl => *scroll = scroll.saturating_add(10).min(max_scroll),
                     KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
                     KeyCode::End | KeyCode::Char('G') => *scroll = max_scroll,
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Overlay::ApprovalDetail { approval_id, result, scroll } => {
+                let width = usize::from(self.last_width.min(96).saturating_sub(2).max(1));
+                let max_scroll =
+                    result.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |s| s.len().saturating_sub(1) / width);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1).min(max_scroll),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(10).min(max_scroll),
+                    KeyCode::Home => *scroll = 0,
+                    KeyCode::End => *scroll = max_scroll,
+                    KeyCode::Char('a') if matches!(result, Some(Ok(_))) => {
+                        let id = approval_id.clone();
+                        return self.authorize(id);
+                    }
+                    KeyCode::Char('d') => {
+                        let id = approval_id.clone();
+                        self.overlay = Overlay::None;
+                        return vec![UiCommand::Approve { approval_id: id, allow: false }];
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Overlay::Skills { selected } => {
+                match key.code {
+                    KeyCode::Esc => self.overlay = Overlay::None,
+                    KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = (*selected + 1).min(self.skills.len().saturating_sub(1))
+                    }
+                    KeyCode::Enter => {
+                        let idx = *selected;
+                        self.pick_skill(idx);
+                    }
                     _ => {}
                 }
                 Vec::new()
@@ -1663,11 +1808,46 @@ impl AppState {
         }
     }
 
+    fn inspect_approval(&mut self, id: &str) -> Vec<UiCommand> {
+        let Some(task) = self.tasks.iter().find(|t| t.approval_id.as_deref() == Some(id)) else {
+            self.set_toast("Approval no longer pending.", true);
+            return Vec::new();
+        };
+        self.overlay = Overlay::ApprovalDetail { approval_id: id.to_owned(), result: None, scroll: 0 };
+        vec![UiCommand::InspectApproval { task: task.id.clone(), approval_id: id.to_owned() }]
+    }
+
+    fn authorize(&mut self, approval_id: String) -> Vec<UiCommand> {
+        let inspected = matches!(&self.overlay, Overlay::ApprovalDetail { approval_id: id, result: Some(Ok(_)), .. } if id == &approval_id);
+        let action =
+            self.tasks.iter().find(|t| t.approval_id.as_ref() == Some(&approval_id)).and_then(|t| t.action.as_ref());
+        if !inspected
+            && matches!(
+                action,
+                Some(
+                    ActionPreview::McpCall { .. }
+                        | ActionPreview::RunSkillScript { .. }
+                        | ActionPreview::Truncated { .. }
+                )
+            )
+        {
+            return self.inspect_approval(&approval_id);
+        }
+        if inspected || self.pending_approvals().len() <= 1 {
+            self.overlay = Overlay::None;
+        }
+        vec![UiCommand::Approve { approval_id, allow: true }]
+    }
+
     fn approve_selected(&mut self, allow: bool, cmds: &mut Vec<UiCommand>) {
         if let Some(approval_id) =
             self.selected_task().filter(|t| t.status == TaskStatus::Approval).and_then(|t| t.approval_id.clone())
         {
-            cmds.push(UiCommand::Approve { approval_id, allow });
+            if allow {
+                cmds.extend(self.authorize(approval_id));
+            } else {
+                cmds.push(UiCommand::Approve { approval_id, allow });
+            }
         } else {
             self.set_toast("Selected task has no pending approval.", true);
         }
@@ -1740,7 +1920,6 @@ impl AppState {
                     id: target.node_id,
                     text: trimmed,
                     review: self.review_mode,
-                    sandbox: self.sandbox_mode,
                     check,
                 }];
             }
@@ -1760,13 +1939,7 @@ impl AppState {
         let text = self.input.take_and_push_history();
         let trimmed = text.trim().to_owned();
         let check = self.armed_check.take();
-        vec![UiCommand::Submit {
-            agent: self.agent.clone(),
-            text: trimmed,
-            review: self.review_mode,
-            sandbox: self.sandbox_mode,
-            check,
-        }]
+        vec![UiCommand::Submit { agent: self.agent.clone(), text: trimmed, review: self.review_mode, check }]
     }
 
     fn execute_slash(&mut self, slash: &str) -> Vec<UiCommand> {
@@ -1815,13 +1988,7 @@ impl AppState {
                 let text = args.to_owned();
                 self.input.take_and_push_history();
                 let check = self.armed_check.take();
-                vec![UiCommand::Submit {
-                    agent: self.agent.clone(),
-                    text,
-                    review: self.review_mode,
-                    sandbox: self.sandbox_mode,
-                    check,
-                }]
+                vec![UiCommand::Submit { agent: self.agent.clone(), text, review: self.review_mode, check }]
             }
             ("plan", Some(_), _) => {
                 let text = args.to_owned();
@@ -1833,7 +2000,6 @@ impl AppState {
                     agent: self.agent.clone(),
                     text: prompt,
                     review: self.review_mode,
-                    sandbox: SandboxMode::ReadOnly,
                     check: None,
                 }]
             }
@@ -1866,6 +2032,18 @@ impl AppState {
             ("skills", None, None) => {
                 self.input.take_and_push_history();
                 vec![UiCommand::LoadSkills]
+            }
+            ("mcp", Some("login"), _) => {
+                self.input.clear();
+                self.set_toast(
+                    "Run teamagents mcp login SERVER in your terminal for interactive authorization.",
+                    false,
+                );
+                Vec::new()
+            }
+            ("mcp", Some(_), _) => {
+                self.input.clear();
+                vec![UiCommand::ManageMcp(args.to_owned())]
             }
             ("mcp", None, None) => {
                 self.input.take_and_push_history();
@@ -1917,43 +2095,7 @@ impl AppState {
                 let base = base_opt.map(str::to_owned);
                 vec![UiCommand::Review { agent: self.agent.clone(), review: self.review_mode, base, check: None }]
             }
-            ("sandbox", None, None) => {
-                self.input.take_and_push_history();
-                let label = self.sandbox_mode.as_str();
-                self.set_toast(format!("Sandbox: {label}"), false);
-                Vec::new()
-            }
-            ("sandbox", Some(mode_str), None) => {
-                self.input.take_and_push_history();
-                match SandboxMode::parse(mode_str) {
-                    Ok(mode) => {
-                        self.sandbox_mode = mode;
-                        let label = mode.as_str();
-                        self.push_event(EventLevel::Info, format!("Sandbox set to {label}."));
-                        self.set_toast(format!("Sandbox: {label}"), false);
-                    }
-                    Err(e) => self.set_toast(e, true),
-                }
-                Vec::new()
-            }
-            ("staged", None, None) => {
-                self.input.take_and_push_history();
-                self.sandbox_mode =
-                    if self.sandbox_mode.is_staged() { SandboxMode::Direct } else { SandboxMode::Staged };
-                let label = self.sandbox_mode.as_str();
-                self.push_event(EventLevel::Info, format!("Sandbox switched to {label}."));
-                self.set_toast(format!("Sandbox: {label}"), false);
-                Vec::new()
-            }
-            ("staged", Some(mode @ ("on" | "off")), None) => {
-                self.input.take_and_push_history();
-                self.sandbox_mode = if mode == "on" { SandboxMode::Staged } else { SandboxMode::Direct };
-                let label = self.sandbox_mode.as_str();
-                self.push_event(EventLevel::Info, format!("Sandbox set to {label}."));
-                self.set_toast(format!("Sandbox: {label}"), false);
-                Vec::new()
-            }
-            ("wb", None, None) => {
+            ("wb", None, None) | ("wb", Some("get"), _) => {
                 self.input.take_and_push_history();
                 self.inspector_tab = InspectorTab::Board;
                 self.inspector_scroll = 0;
@@ -1995,90 +2137,17 @@ impl AppState {
             self.set_toast("Select a session first before writing to its whiteboard.", true);
             return Vec::new();
         };
-        let trimmed = args.trim();
-        let mut tokens = trimmed.split_whitespace();
-        let Some(first) = tokens.next() else {
-            return Vec::new();
-        };
-        let parse_kind_key = |raw: &str| -> (Option<String>, String) {
-            if let Some((k, rest)) = raw.split_once(':') {
-                if matches!(k, "note" | "contract" | "claim" | "question" | "decision") && !rest.is_empty() {
-                    return (Some(k.to_owned()), rest.to_owned());
-                }
-            }
-            (None, raw.to_owned())
-        };
-        let body_after = |verb: Option<&str>, raw_key: &str| -> String {
-            let after_verb = match verb {
-                Some(v) => trimmed.strip_prefix(v).unwrap_or(trimmed).trim_start(),
-                None => trimmed,
-            };
-            after_verb.strip_prefix(raw_key).unwrap_or("").trim().to_owned()
-        };
-        let cmd = match first {
-            "get" => {
+        match parse_wb_slash(args) {
+            Ok(write) => {
                 self.input.take_and_push_history();
                 self.inspector_tab = InspectorTab::Board;
-                self.inspector_scroll = 0;
-                return Vec::new();
+                vec![UiCommand::WbWrite { root_id, write }]
             }
-            "resolve" => {
-                let Some(raw_key) = tokens.next() else {
-                    self.set_toast("Usage: /wb resolve KEY [NOTE]", true);
-                    return Vec::new();
-                };
-                let (kind, key) = parse_kind_key(raw_key);
-                let body = body_after(Some("resolve"), raw_key);
-                let content = (!body.is_empty()).then_some(body);
-                UiCommand::WbWrite { root_id, key, mode: "resolve".into(), kind, content }
+            Err(e) => {
+                self.set_toast(e, true);
+                Vec::new()
             }
-            "delete" | "del" => {
-                let Some(raw_key) = tokens.next() else {
-                    self.set_toast("Usage: /wb delete KEY", true);
-                    return Vec::new();
-                };
-                let (_, key) = parse_kind_key(raw_key);
-                UiCommand::WbWrite { root_id, key, mode: "delete".into(), kind: None, content: None }
-            }
-            "append" => {
-                let Some(raw_key) = tokens.next() else {
-                    self.set_toast("Usage: /wb append KEY TEXT", true);
-                    return Vec::new();
-                };
-                let (kind, key) = parse_kind_key(raw_key);
-                let body = body_after(Some("append"), raw_key);
-                if body.is_empty() {
-                    self.set_toast("Usage: /wb append KEY TEXT", true);
-                    return Vec::new();
-                }
-                UiCommand::WbWrite { root_id, key, mode: "append".into(), kind, content: Some(body) }
-            }
-            "set" => {
-                let Some(raw_key) = tokens.next() else {
-                    self.set_toast("Usage: /wb set [kind:]KEY TEXT", true);
-                    return Vec::new();
-                };
-                let (kind, key) = parse_kind_key(raw_key);
-                let body = body_after(Some("set"), raw_key);
-                if body.is_empty() {
-                    self.set_toast("Usage: /wb set [kind:]KEY TEXT", true);
-                    return Vec::new();
-                }
-                UiCommand::WbWrite { root_id, key, mode: "set".into(), kind, content: Some(body) }
-            }
-            raw_key => {
-                let (kind, key) = parse_kind_key(raw_key);
-                let body = body_after(None, raw_key);
-                if body.is_empty() {
-                    self.set_toast("Usage: /wb [set|append|resolve|del] [kind:]KEY TEXT", true);
-                    return Vec::new();
-                }
-                UiCommand::WbWrite { root_id, key, mode: "set".into(), kind, content: Some(body) }
-            }
-        };
-        self.input.take_and_push_history();
-        self.inspector_tab = InspectorTab::Board;
-        vec![cmd]
+        }
     }
 
     fn parse_checked_effort(&mut self, effort: &str) -> Option<Option<String>> {
@@ -2271,7 +2340,7 @@ mod tests {
 
     #[test]
     fn rebuild_tree_orders_newest_root_first_stays_blank_on_open_and_supports_collapse() {
-        let mut state = AppState::new("repo".into(), "default".into(), false, SandboxMode::Direct);
+        let mut state = AppState::new("repo".into(), "default".into(), false);
         let r1 = TaskRecord::from_value(&json!({"id":"r1","agent":"default","status":"done","prompt":"old"})).unwrap();
         let c1 =
             TaskRecord::from_value(&json!({"id":"c1","root":"r1","parent":"r1","agent":"a","status":"done"})).unwrap();
@@ -2297,7 +2366,6 @@ mod tests {
                 agent: "default".into(),
                 text: "fresh prompt".into(),
                 review: false,
-                sandbox: SandboxMode::Direct,
                 check: None
             }]
         );
@@ -2315,7 +2383,7 @@ mod tests {
 
     #[test]
     fn two_step_delete_arms_disarms_expires_and_confirms() {
-        let mut state = AppState::new("repo".into(), "default".into(), false, SandboxMode::Direct);
+        let mut state = AppState::new("repo".into(), "default".into(), false);
         let r1 =
             TaskRecord::from_value(&json!({"id":"r1","agent":"default","status":"done","prompt":"First"})).unwrap();
         let r2 =
@@ -2364,7 +2432,7 @@ mod tests {
 
     #[test]
     fn shortcuts_and_slash_commands_are_complementary_and_hitmap_dispatches_clicks() {
-        let mut state = AppState::new("repo".into(), "default".into(), false, SandboxMode::Direct);
+        let mut state = AppState::new("repo".into(), "default".into(), false);
         let child = TaskRecord::from_value(&json!({
             "id": "c1", "root": "r1", "parent": "r1", "agent": "worker",
             "status": "approval", "approval_id": "appr-42",
@@ -2387,19 +2455,13 @@ mod tests {
         state.handle_key(ctrl_key('b'));
         assert!(state.sidebar_visible);
 
-        // /review and /staged work as configuration slash commands.
+        // /review works as a configuration slash command.
         state.input.set_text("/review on");
         state.handle_key(key(KeyCode::Enter));
         assert!(state.review_mode);
         state.input.set_text("/review off");
         state.handle_key(key(KeyCode::Enter));
         assert!(!state.review_mode);
-        state.input.set_text("/staged on");
-        state.handle_key(key(KeyCode::Enter));
-        assert_eq!(state.sandbox_mode, SandboxMode::Staged);
-        state.input.set_text("/staged off");
-        state.handle_key(key(KeyCode::Enter));
-        assert_eq!(state.sandbox_mode, SandboxMode::Direct);
 
         // /wb without args switches to Board tab.
         state.input.set_text("/wb");
@@ -2427,7 +2489,7 @@ mod tests {
 
     #[test]
     fn stale_clarification_refuses_submission_without_clearing_composer() {
-        let mut state = AppState::new("repo".into(), "default".into(), false, SandboxMode::Direct);
+        let mut state = AppState::new("repo".into(), "default".into(), false);
         let q1 =
             TaskRecord::from_value(&json!({"id":"r1","agent":"default","status":"input","question":"Which?"})).unwrap();
         state.selected_task_id = Some("r1".into());
@@ -2457,19 +2519,13 @@ mod tests {
         let cmds = state.handle_key(key(KeyCode::Enter));
         assert_eq!(
             cmds,
-            vec![UiCommand::Submit {
-                agent: "default".into(),
-                text: "Linux".into(),
-                review: false,
-                sandbox: SandboxMode::Direct,
-                check: None
-            }]
+            vec![UiCommand::Submit { agent: "default".into(), text: "Linux".into(), review: false, check: None }]
         );
     }
 
     #[test]
     fn composer_continues_sole_leaf_or_summarizer_and_ctrl_n_resets_to_new_session() {
-        let mut state = AppState::new("repo".into(), "default".into(), false, SandboxMode::Direct);
+        let mut state = AppState::new("repo".into(), "default".into(), false);
         let r1 = TaskRecord::from_value(&json!({
             "id": "r1", "root": "r1", "agent": "default", "status": "done", "kind": "root",
             "prompt": "Round 1", "result": "Summarized",
@@ -2495,13 +2551,7 @@ mod tests {
         let cmds = state.handle_key(key(KeyCode::Enter));
         assert_eq!(
             cmds,
-            vec![UiCommand::Continue {
-                id: "sum-1".into(),
-                text: "follow up".into(),
-                review: false,
-                sandbox: SandboxMode::Direct,
-                check: None
-            }]
+            vec![UiCommand::Continue { id: "sum-1".into(), text: "follow up".into(), review: false, check: None }]
         );
 
         // Also test /wb <kind>:<key> <text> emits WbWrite for the selected session root.
@@ -2511,10 +2561,14 @@ mod tests {
             wb_cmds,
             vec![UiCommand::WbWrite {
                 root_id: "r1".into(),
-                key: "api".into(),
-                mode: "set".into(),
-                kind: Some("decision".into()),
-                content: Some("Use JSON".into()),
+                write: WhiteboardWrite {
+                    key: "api".into(),
+                    mode: "set".into(),
+                    kind: Some("decision".into()),
+                    content: Some("Use JSON".into()),
+                    expected_version: None,
+                    mentions: Vec::new(),
+                },
             }]
         );
 
@@ -2526,7 +2580,7 @@ mod tests {
 
     #[test]
     fn model_modal_and_slash_commands_switch_providers_and_manage_custom_providers() {
-        let mut state = AppState::new("proj".into(), "default".into(), false, SandboxMode::Direct);
+        let mut state = AppState::new("proj".into(), "default".into(), false);
         let providers = vec![
             ProviderSummary {
                 name: "chatgpt".into(),
@@ -2579,7 +2633,7 @@ mod tests {
         );
 
         // /model providers focuses ProviderBar; moving Right switches to deepseek, pre-fills default_model,
-        // triggers LoadModels("deepseek"), and Enter commits SetModel with provider: Some(Some("deepseek")).
+        // triggers LoadModels("deepseek"), and Enter commits SetModel without clobbering saved model/effort overrides.
         state.input.set_text("/model providers");
         let cmds = state.handle_key(key(KeyCode::Enter));
         assert_eq!(cmds, vec![UiCommand::LoadModels(Some("chatgpt".into()))]);
@@ -2588,10 +2642,22 @@ mod tests {
         let save_switched = state.handle_key(key(KeyCode::Enter));
         assert_eq!(
             save_switched,
+            vec![UiCommand::SetModel { provider: Some(Some("deepseek".into())), model: None, effort: None }]
+        );
+
+        // Switching provider AND editing model/effort forwards only the edited override(s).
+        state.input.set_text("/model providers");
+        state.handle_key(key(KeyCode::Enter));
+        state.handle_key(key(KeyCode::Right));
+        state.handle_key(key(KeyCode::Tab)); // ModelInput
+        state.handle_key(key(KeyCode::Char('2')));
+        let save_edited = state.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            save_edited,
             vec![UiCommand::SetModel {
                 provider: Some(Some("deepseek".into())),
-                model: Some(Some("deepseek-flash".into())),
-                effort: Some(Some("high".into())),
+                model: Some(Some("deepseek-flash2".into())),
+                effort: None,
             }]
         );
 
@@ -2628,23 +2694,62 @@ mod tests {
     }
 
     #[test]
-    fn codex_slash_commands_steering_and_at_mentions_work() {
-        let mut state = AppState::new("repo".into(), "default".into(), false, SandboxMode::Direct);
-
-        // /sandbox switches modes including read-only.
-        state.input.set_text("/sandbox read-only");
+    fn skill_picker_and_completion_insert_the_selected_id_without_submitting() {
+        let mut state = AppState::new("repo".into(), "default".into(), false);
+        let skills = ["fixture@first", "fixture@second"].into_iter().map(|id| {
+            serde_json::from_value(serde_json::json!({"id":id,"name":"fixture","description":"Fixture","scope":"repo","path":"SKILL.md"})).unwrap()
+        }).collect();
+        state.apply_backend_event(BackendEvent::SkillsLoaded { skills, open: true });
+        state.handle_key(key(KeyCode::Down));
         assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
-        assert_eq!(state.sandbox_mode, SandboxMode::ReadOnly);
+        assert_eq!(state.input.as_str(), "$fixture@second ");
+        state.input.set_text("run $fix");
+        assert!(state.handle_key(key(KeyCode::Tab)).is_empty());
+        assert_eq!(state.input.as_str(), "run $fixture@first ");
+        state.input.set_text("/mcp login fixture");
+        assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+        state.input.set_text("/mcp get fixture");
+        assert_eq!(state.handle_key(key(KeyCode::Enter)), vec![UiCommand::ManageMcp("get fixture".into())]);
+    }
 
-        // /plan forces SandboxMode::ReadOnly even if toggled back to Direct.
-        state.input.set_text("/sandbox direct");
-        state.handle_key(key(KeyCode::Enter));
-        assert_eq!(state.sandbox_mode, SandboxMode::Direct);
+    #[test]
+    fn exact_approval_uses_matching_untruncated_detail_and_preserves_json_arguments() {
+        let mut state = AppState::new("repo".into(), "default".into(), true);
+        let action = serde_json::json!({"op":"mcp_call","server":"fixture","tool":"large","arguments":{"key":"\u{202e}测试\u{1b}","end":"x".repeat(5000)},"server_revision":"binding"});
+        let row = serde_json::json!({"id":"t","root":"t","agent":"default","status":"approval","approval_id":"a1","action":{"op":"mcp_call","preview":"…","truncated":true}});
+        state.tasks.push(TaskRecord::from_value(&row).unwrap());
+        assert_eq!(
+            state.authorize("a1".into()),
+            vec![UiCommand::InspectApproval { task: "t".into(), approval_id: "a1".into() }]
+        );
+        assert!(super::super::exact_action(&row, "a1").is_err());
+        state.apply_backend_event(BackendEvent::ApprovalLoaded {
+            approval_id: "old".into(),
+            result: Ok("stale".into()),
+        });
+        assert!(state.handle_key(key(KeyCode::Char('a'))).is_empty());
+        let status = serde_json::json!({"pending_approvals":[{"approval_id":"a2","action":{}},{"approval_id":"a1","action":action}]});
+        let exact = super::super::exact_action(&status, "a1").unwrap();
+        assert!(exact.is_ascii());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&exact).unwrap(), action);
+        state.apply_backend_event(BackendEvent::ApprovalLoaded { approval_id: "a1".into(), result: Ok(exact) });
+        assert!(state.handle_key(key(KeyCode::End)).is_empty());
+        assert!(matches!(state.overlay, Overlay::ApprovalDetail { scroll, .. } if scroll > 0));
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('a'))),
+            vec![UiCommand::Approve { approval_id: "a1".into(), allow: true }]
+        );
+    }
+
+    #[test]
+    fn codex_slash_commands_steering_and_at_mentions_work() {
+        let mut state = AppState::new("repo".into(), "default".into(), false);
+
         state.input.set_text("/plan inspect architecture");
         let plan_cmds = state.handle_key(key(KeyCode::Enter));
         assert!(matches!(
             plan_cmds.as_slice(),
-            [UiCommand::Submit { sandbox: SandboxMode::ReadOnly, text, .. }]
+            [UiCommand::Submit { text, .. }]
                 if text.contains("inspect architecture") && text.contains("update_plan")
         ));
 
@@ -2692,6 +2797,10 @@ mod tests {
             "src/tui/state.rs".into(),
             "src/main.rs".into(),
         ]));
+        state.input.set_text("/wb set key note --mention @tstate");
+        assert!(state.active_mention().is_none());
+        assert!(matches!(state.handle_key(key(KeyCode::Enter)).as_slice(),
+            [UiCommand::WbWrite { write, .. }] if write.mentions == ["@tstate"]));
         state.input.set_text("check @tstate");
         assert!(state.active_mention().is_some());
         assert!(state.handle_key(key(KeyCode::Tab)).is_empty());

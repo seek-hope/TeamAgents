@@ -17,7 +17,7 @@ fn request(conn: &mut UnixStream) -> Value {
     let hello: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["body"], json!({"op":"hello"}));
-    writeln!(reader.get_mut(), "{}", json!({"value":{"protocol":3}})).unwrap();
+    writeln!(reader.get_mut(), "{}", json!({"value":{"protocol":3,"whiteboard_mentions":true}})).unwrap();
     line.clear();
     reader.read_line(&mut line).unwrap();
     let frame: Value = serde_json::from_str(&line).unwrap();
@@ -53,6 +53,106 @@ impl Drop for Lab {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn cli_and_plain_chat_send_only_explicit_whiteboard_mentions_and_read_snapshots() {
+    let (lab, socket) = Lab::new();
+    let peer = thread::spawn(move || {
+        let mut writes = 0;
+        let mut reads = 0;
+        while reads < 2 {
+            let (mut conn, _) = socket.accept().unwrap();
+            let req = request(&mut conn);
+            let value = match req["op"].as_str().unwrap() {
+                "tasks" => json!([]),
+                "submit" => json!({"id":"r1"}),
+                "wb_write" => {
+                    let mut expected = json!({"op":"wb_write", "id":"r1", "mode":"set", "kind":"note",
+                        "key":"api", "content":"ask @helper  later"});
+                    if writes < 2 {
+                        expected["mentions"] = json!(["@worker", "@all"]);
+                    }
+                    assert_eq!(req, expected);
+                    writes += 1;
+                    json!({"mode":"set","key":"api","seq":writes,"mention_count":if writes < 3 { 1 } else { 0 }})
+                }
+                "whiteboard" => {
+                    assert_eq!(req, json!({"op":"whiteboard", "id":"r1"}));
+                    reads += 1;
+                    json!({"root":"r1","seq":3,"recipients":[{"mention":"@worker"}],"entries":[
+                        {"key":"api","freshness":"outdated","outdated_streak":1},
+                        {"key":"legacy"}
+                    ]})
+                }
+                op => panic!("unexpected request: {op}"),
+            };
+            writeln!(conn, "{}", json!({"value":value})).unwrap();
+        }
+        assert_eq!(writes, 3);
+    });
+    let cli = lab
+        .client("wb")
+        .args(["r1", "set", "note:api", "ask @helper  later", "--mention", "@worker", "--mention", "@all"])
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    assert!(String::from_utf8_lossy(&cli.stdout).contains("recipients notified: 1"));
+    let mut chat = lab
+        .client("chat")
+        .arg("--plain")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(chat.stdin.take().unwrap(), "/new task\n/wb set note:api invalid --mention\n/wb set note:api ask @helper  later --mention @worker --mention @all\n/wb note:api ask @helper  later\n/wb\n/wb get\n/quit").unwrap();
+    let out = chat.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--mention requires @name"));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    for label in [
+        "Available recipients: @worker",
+        "freshness: outdated, outdated_streak: 1/2",
+        "freshness: up-to-date, outdated_streak: 0/2",
+    ] {
+        assert_eq!(stdout.matches(label).count(), 2, "{stdout}");
+    }
+    peer.join().unwrap();
+}
+
+#[test]
+fn jsonl_waiter_rotates_approval_pages_and_announces_each_id_once() {
+    let (lab, socket) = Lab::new();
+    let peer = thread::spawn(move || {
+        let (mut conn, _) = socket.accept().unwrap();
+        assert_eq!(request(&mut conn)["op"], "submit");
+        writeln!(conn, "{}", json!({"value":{"id":"root"}})).unwrap();
+        for (poll, cursor) in [None, Some(19), None, Some(19)].into_iter().enumerate() {
+            let (mut conn, _) = socket.accept().unwrap();
+            let body = request(&mut conn);
+            assert_eq!(body["op"], "status");
+            assert_eq!(body.get("pending_approval_cursor"), cursor.map(|n| json!(n)).as_ref());
+            let row = |id| json!({"task":"child","approval_id":id,"action":{"op":"shell","command":id}});
+            let reply = match poll {
+                0 | 2 => json!({"status":"waiting","pending_approvals":[row("a")],"pending_approval_cursor":19}),
+                1 => json!({"status":"waiting","pending_approvals":[row("b")],"pending_approval_cursor":null}),
+                _ => json!({"status":"done"}),
+            };
+            writeln!(conn, "{}", json!({"value":reply})).unwrap();
+        }
+    });
+    let output = lab.client("exec").args(["--jsonl", "--timeout", "10", "run"]).output().unwrap();
+    peer.join().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let ids: Vec<_> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|v| v["type"] == "approval")
+        .map(|v| v["approval_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["a", "b"]);
 }
 
 #[test]

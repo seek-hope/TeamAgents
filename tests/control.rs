@@ -26,6 +26,8 @@ impl Session {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.dir)
+            .env("GIT_CEILING_DIRECTORIES", &self.dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["--session"])
             .arg(&self.state)
             .arg("--workspace")
@@ -95,4 +97,39 @@ fn refuse_overlap_foreign_data_and_unsafe_state_directory() {
     let before = fs::read(&db_path).unwrap();
     assert!(!session.run(&session.work, &["members"]).status.success());
     assert_eq!(fs::read(&db_path).unwrap(), before);
+}
+
+#[test]
+fn diff_reports_git_errors_and_handles_first_commit() {
+    let session = Session::new();
+    let diff = || session.run(&session.work, &["diff"]);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&session.work)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &session.dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let text = || {
+        let out = diff();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(!diff().status.success());
+    git(&["init", "-q"]);
+    let tracked = session.work.join("tracked");
+    fs::write(&tracked, "first\n").unwrap();
+    git(&["add", "tracked"]);
+    fs::write(&tracked, "second\n").unwrap();
+    let unborn = text();
+    assert!(unborn.contains("+first") && unborn.contains("+second"));
+    git(&["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qam", "fixture"]);
+    assert!(text().contains("Working tree is clean"));
+    fs::write(tracked, "changed\n").unwrap();
+    assert!(text().contains("+changed"));
 }

@@ -3,7 +3,6 @@ use crate::{
     protocol::{
         outcome_label, preview, sanitize_inline, sanitize_multiline, ActionPreview, Policy, StageKind, TaskStatus,
     },
-    sandbox::SandboxMode,
     tui::{
         input::matching_commands,
         state::{
@@ -816,12 +815,7 @@ fn render_welcome(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette
             Span::styled("   Model   ", pal.muted()),
             Span::styled(model_lbl, pal.secondary()),
         ]),
-        Line::from(vec![
-            Span::styled("  Policy      ", pal.muted()),
-            Span::styled(pol, pal.secondary()),
-            Span::styled("   Sandbox   ", pal.muted()),
-            Span::styled(state.sandbox_mode.as_str(), pal.secondary()),
-        ]),
+        Line::from(vec![Span::styled("  Policy      ", pal.muted()), Span::styled(pol, pal.secondary())]),
         Line::from(""),
         Line::from(Span::styled("▎ Workflow", Style::default().fg(pal.rainbow[6]).add_modifier(Modifier::BOLD))),
         Line::from(vec![
@@ -846,8 +840,6 @@ fn render_welcome(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette
             Span::styled("/check", Style::default().fg(pal.rainbow[2])),
             Span::styled(", ", pal.muted()),
             Span::styled("/review", Style::default().fg(pal.rainbow[1])),
-            Span::styled(", ", pal.muted()),
-            Span::styled("/staged", Style::default().fg(pal.rainbow[5])),
             Span::styled(", ", pal.muted()),
             Span::styled("/wb", Style::default().fg(pal.rainbow[6])),
         ]),
@@ -909,10 +901,6 @@ fn build_summary_docs(state: &AppState, pal: &Palette) -> Vec<DocLine> {
     if let Some(pol) = task.policy {
         meta.push(ds("  ·  policy: ", pal.muted()));
         meta.push(ds(pol.as_str().to_owned(), if pol == Policy::Review { pal.active() } else { pal.muted() }));
-    }
-    if let Some(sb) = &task.sandbox {
-        meta.push(ds("  ·  sandbox: ", pal.muted()));
-        meta.push(ds(sanitize_inline(sb), pal.secondary()));
     }
     docs.push(DocLine::blank());
     docs.push(DocLine::from_spans(meta));
@@ -1202,7 +1190,13 @@ fn build_evidence_docs(state: &AppState, pal: &Palette) -> Vec<DocLine> {
         DocLine::blank(),
         DocLine::text("Runtime-observed execution receipts (model narrative is separate):", pal.muted()),
     ];
-    if task.evidence.is_empty() {
+    if task.evidence_truncated {
+        docs.push(DocLine::text(
+            format!("  Full records: teamagents evidence {}", sanitize_inline(&task.id)),
+            pal.muted(),
+        ));
+    }
+    if task.evidence.is_empty() && !task.evidence_truncated {
         docs.push(DocLine::blank());
         docs.push(DocLine::text("  No completed operation receipts on this stage.", pal.muted()));
     } else {
@@ -1365,18 +1359,12 @@ fn build_board_docs(state: &AppState, pal: &Palette) -> Vec<DocLine> {
             ds("Collaborative Whiteboard ", pal.accent_bold()),
             ds(format!("(seq {}, {} entries)", task.whiteboard_seq, task.whiteboard.len()), pal.secondary()),
         ]),
-        DocLine::from_spans(vec![ds(
-            "Actions: wb_read, wb_write (set/append/resolve/delete), wb_wait · User: /wb ...",
-            pal.muted(),
-        )]),
+        DocLine::from_spans(vec![ds("Post a note: /wb set KEY TEXT [--mention @name]...", pal.muted())]),
         DocLine::from_spans(Vec::new()),
     ];
     if task.whiteboard.is_empty() {
         docs.push(DocLine::from_spans(vec![ds("Whiteboard is empty.", pal.muted())]));
-        docs.push(DocLine::from_spans(vec![ds(
-            "Use `/wb set KEY VALUE` or let sibling leaves coordinate with `wb_write`.",
-            pal.muted(),
-        )]));
+        docs.push(DocLine::from_spans(vec![ds("Notes posted by you or members will appear here.", pal.muted())]));
         return docs;
     }
     for entry in &task.whiteboard {
@@ -1401,6 +1389,7 @@ fn build_board_docs(state: &AppState, pal: &Palette) -> Vec<DocLine> {
                 pal.muted(),
             ),
         ]));
+        docs.push(DocLine::from_spans(vec![ds(format!("    {}", entry.freshness_summary()), pal.secondary())]));
         for line in entry.content.lines() {
             docs.push(DocLine::from_spans(vec![ds(format!("    {}", sanitize_inline(line)), pal.secondary())]));
         }
@@ -1439,6 +1428,30 @@ fn push_action_preview_docs(docs: &mut Vec<DocLine>, action: &ActionPreview, pal
                 ));
             }
             docs.push(DocLine::from_spans(spans));
+        }
+        ActionPreview::EditLines { path, edits } => {
+            docs.push(DocLine::from_spans(vec![
+                ds("  edit_lines: ", pal.accent_bold()),
+                ds(sanitize_inline(path), pal.primary()),
+                ds(format!(" ({} edit(s))", edits.len()), pal.muted()),
+            ]));
+            for edit in edits.iter().take(24) {
+                let mode = edit.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
+                let start = edit.get("start").and_then(|v| v.as_str()).unwrap_or("?");
+                let end = edit.get("end").and_then(|v| v.as_str());
+                let range = match end {
+                    Some(e) => format!("{mode} {start}..{e}"),
+                    None => format!("{mode} {start}"),
+                };
+                docs.push(DocLine::text(format!("  @ {range}"), pal.accent_bold()));
+                if let Some(content) = edit.get("content").and_then(|v| v.as_str()) {
+                    let style = if mode == "delete" { pal.diff_del() } else { pal.diff_add() };
+                    let bg = if mode == "delete" { pal.diff_del_bg } else { pal.diff_add_bg };
+                    for line in sanitize_multiline(content).lines().take(20) {
+                        docs.push(DocLine::text(format!("  + {line}"), style).with_bg(bg));
+                    }
+                }
+            }
         }
         ActionPreview::EditFile { path, old, new } => {
             docs.push(DocLine::from_spans(vec![
@@ -1480,11 +1493,14 @@ fn push_action_preview_docs(docs: &mut Vec<DocLine>, action: &ActionPreview, pal
                 ds(sanitize_inline(&format!("{pattern}{suffix}")), pal.primary()),
             ]));
         }
-        ActionPreview::ReadSkill { name } => {
+        ActionPreview::ReadSkill { .. } | ActionPreview::RunSkillScript { .. } => {
             docs.push(DocLine::from_spans(vec![
-                ds("  read_skill: ", pal.accent_bold()),
-                ds(sanitize_inline(name), pal.primary()),
+                ds(format!("  {}: ", action.op()), pal.accent_bold()),
+                ds(sanitize_inline(&action.label()), pal.primary()),
             ]));
+            if let ActionPreview::RunSkillScript { args, .. } = action {
+                docs.push(DocLine::text(format!("  args: {}", preview(&args.to_string(), 300)), pal.secondary()));
+            }
         }
         ActionPreview::McpList { server } => {
             docs.push(DocLine::from_spans(vec![
@@ -1492,11 +1508,21 @@ fn push_action_preview_docs(docs: &mut Vec<DocLine>, action: &ActionPreview, pal
                 ds(sanitize_inline(server.as_deref().unwrap_or("all")), pal.primary()),
             ]));
         }
-        ActionPreview::McpCall { server, tool } => {
+        ActionPreview::McpCall { server, tool, arguments, revision } => {
             docs.push(DocLine::from_spans(vec![
                 ds("  mcp_call: ", pal.accent_bold()),
                 ds(sanitize_inline(&format!("{server}:{tool}")), pal.primary()),
             ]));
+            docs.push(DocLine::text(format!("  arguments: {}", preview(&arguments.to_string(), 300)), pal.secondary()));
+            if let Some(rev) = revision {
+                docs.push(DocLine::text(format!("  server_revision: {}", sanitize_inline(rev)), pal.secondary()));
+            }
+        }
+        ActionPreview::Truncated { op } => {
+            docs.push(DocLine::text(
+                format!("  {} — truncated preview; inspect the full action", sanitize_inline(op)),
+                pal.warn(),
+            ));
         }
         ActionPreview::Other { op, summary } => {
             docs.push(DocLine::from_spans(vec![
@@ -1774,13 +1800,6 @@ fn render_status_bar(frame: &mut Frame, area: Rect, state: &AppState, pal: &Pale
         pal.muted().bg(pal.sidebar_bg)
     };
     writer.push(pol_lbl, pol_style, None);
-    match state.sandbox_mode {
-        SandboxMode::Direct => {}
-        SandboxMode::Staged => writer.push(" · staged", Style::default().fg(pal.rainbow[2]).bg(pal.sidebar_bg), None),
-        SandboxMode::ReadOnly => {
-            writer.push(" · read-only", Style::default().fg(pal.rainbow[3]).bg(pal.sidebar_bg), None);
-        }
-    }
     if let Some(chk) = &state.armed_check {
         writer.push(format!(" · check: {}", truncate_display(chk, 18)), pal.accent_soft().bg(pal.sidebar_bg), None);
     }
@@ -1855,8 +1874,14 @@ fn render_mention_popup(
     pal: &Palette,
     hits: &mut HitMap,
 ) {
-    let Some((_, _, _, matches)) = state.active_mention() else {
+    let Some((start, _, _, matches)) = state.active_mention() else {
         return;
+    };
+    let marker = &state.input.as_str()[start..start + 1];
+    let title = if marker == "$" {
+        " Skills ($) — Tab/Enter or Click "
+    } else {
+        " Workspace Files (@) — Tab/Enter or Click "
     };
     let max_items = matches.len().min(9);
     let h = (max_items + 2) as u16;
@@ -1869,7 +1894,7 @@ fn render_mention_popup(
         .border_type(BorderType::Rounded)
         .style(pal.elevated())
         .border_style(pal.border(true))
-        .title(Span::styled(" Workspace Files (@) — Tab/Enter or Click ", pal.accent_bold()));
+        .title(Span::styled(title, pal.accent_bold()));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -1882,7 +1907,7 @@ fn render_mention_popup(
         let selected = row_idx == sel;
         let bg = if selected { pal.selected_bg } else { pal.elevated_bg };
         let row_rect = Rect::new(inner.x, ry, inner.width, 1);
-        let text = format!(" @{}", truncate_display(path, inner.width.saturating_sub(3) as usize));
+        let text = format!(" {marker}{}", truncate_display(path, inner.width.saturating_sub(3) as usize));
         let pad = (inner.width as usize).saturating_sub(text.width());
         let line = Line::from(vec![
             Span::styled(text, if selected { pal.selected_row() } else { pal.primary().bg(bg) }),
@@ -1976,6 +2001,7 @@ fn render_modal(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette, 
                 w.push(" ✓ Approve (a) ", pal.pill(pal.ok), Some(HitTarget::ModalApprove(aid.clone())));
                 w.push("  ", pal.elevated(), None);
                 w.push(" ✗ Deny (d) ", pal.pill(pal.error), Some(HitTarget::ModalDeny(aid.clone())));
+                w.push("  Inspect (i) ", pal.accent(), Some(HitTarget::InspectApproval(aid.clone())));
                 frame.render_widget(Paragraph::new(w.finish()), body[1]);
             }
         }
@@ -1985,6 +2011,8 @@ fn render_modal(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette, 
             initial_provider: _,
             model_input,
             effort_idx,
+            model_edited: _,
+            effort_edited: _,
             catalog,
             selected_catalog,
             field,
@@ -2177,6 +2205,78 @@ fn render_modal(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette, 
                 frame.set_cursor_position(Position::new(cx, inner.y + 2));
             }
         }
+        Overlay::ApprovalDetail { approval_id, result, scroll } => {
+            let rect = centered_rect(area, 96, 28);
+            hits.push(rect, HitTarget::ModalSurface);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .style(pal.elevated())
+                .border_style(pal.warn())
+                .title(Span::styled(
+                    format!(" Exact action · {} · [Esc] Close ", sanitize_inline(approval_id)),
+                    pal.warn(),
+                ));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            let areas = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+            match result {
+                None => frame.render_widget(Paragraph::new("Loading pending action…"), areas[0]),
+                Some(Err(e)) => frame.render_widget(Paragraph::new(sanitize_inline(e)).style(pal.warn()), areas[0]),
+                Some(Ok(text)) => {
+                    let width = usize::from(inner.width.max(1));
+                    let rows = text.len().div_ceil(width);
+                    let top = (*scroll).min(rows.saturating_sub(usize::from(areas[0].height.max(1))));
+                    let lines: Vec<_> = text.as_bytes()[top * width..]
+                        .chunks(width)
+                        .take(areas[0].height as usize)
+                        .map(|row| Line::from(std::str::from_utf8(row).expect("exact action is ASCII")))
+                        .collect();
+                    frame.render_widget(Paragraph::new(lines), areas[0]);
+                    let mut w = HitSpanWriter::new(areas[1], hits);
+                    w.push(" Approve (a) ", pal.pill(pal.ok), Some(HitTarget::ModalApprove(approval_id.clone())));
+                    w.push(" Deny (d) ", pal.pill(pal.error), Some(HitTarget::ModalDeny(approval_id.clone())));
+                    w.push(format!("  {}/{}  ↑↓/PgUp/PgDn", top + 1, rows), pal.secondary(), None);
+                    frame.render_widget(Paragraph::new(w.finish()), areas[1]);
+                }
+            }
+        }
+        Overlay::Skills { selected } => {
+            let rect = centered_rect(area, 90, 20);
+            hits.push(rect, HitTarget::ModalSurface);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .style(pal.elevated())
+                .border_style(pal.border(true))
+                .title(Span::styled(" Local Skills — [↑↓] Pick  [Enter] Insert  [Esc] Close ", pal.accent_bold()));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            if let Some(skill) = state.skills.get(*selected) {
+                let areas = Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(inner);
+                let top = (selected + 1).saturating_sub(areas[0].height as usize);
+                for (row, (i, entry)) in
+                    state.skills.iter().enumerate().skip(top).take(areas[0].height as usize).enumerate()
+                {
+                    let r = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+                    let label = format!(
+                        " ${}  [{}]  {}",
+                        entry.id,
+                        entry.scope,
+                        entry.interface.display_name.as_deref().unwrap_or(&entry.name)
+                    );
+                    let style = if i == *selected { pal.selected_row() } else { pal.primary() };
+                    frame.render_widget(Paragraph::new(sanitize_inline(&label)).style(style), r);
+                    hits.push(r, HitTarget::ModalSkillRow(i));
+                }
+                let info = format!("{}\n{}", sanitize_inline(&skill.description), sanitize_inline(&skill.path));
+                frame.render_widget(Paragraph::new(info).style(pal.secondary()).wrap(Wrap { trim: false }), areas[1]);
+            } else {
+                frame.render_widget(Paragraph::new(" No local skills discovered."), inner);
+            }
+        }
         Overlay::Agents { selected } => {
             let rect = centered_rect(area, 48, 16);
             hits.push(rect, HitTarget::ModalSurface);
@@ -2272,7 +2372,7 @@ fn render_modal(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette, 
             frame.render_widget(block, rect);
             let help_lines = vec![
                 Line::from(Span::styled(" Keyboard Shortcuts (Navigation, Layout & Actions)", pal.section_title())),
-                Line::from("  Tab/BackTab  Complete /cmd or @file / cycle panes   Ctrl+N   New blank session"),
+                Line::from("  Tab/BackTab  Complete /cmd, @file or $skill / cycle panes   Ctrl+N   New blank session"),
                 Line::from("  Ctrl+B       Toggle sidebar                         Ctrl+P   Pending approvals queue"),
                 Line::from("  Alt+1..5     Inspector tabs                         F1 / ?   Toggle help sheet"),
                 Line::from("  Ctrl+Q       Leave TUI (daemon keeps running)       Del ×2   Delete root session"),
@@ -2285,12 +2385,11 @@ fn render_modal(frame: &mut Frame, area: Rect, state: &AppState, pal: &Palette, 
                 Line::from("  /model [provider P|MODEL [EFFORT]|...]     Switch provider, model & effort"),
                 Line::from("  /provider [list|use P|add ...|remove NAME] Manage custom providers"),
                 Line::from("  /to [NAME]             /check [CMD|off]    Pick agent or arm --check"),
-                Line::from("  /sandbox [direct|staged|read-only]         Select workspace sandbox mode"),
-                Line::from("  /plan TEXT             /review code [BASE] Run read-only plan or code review"),
+                Line::from("  /plan TEXT             /review code [BASE] Run plan or code review"),
                 Line::from("  /diff [BASE]           /steer TEXT         View git diff or steer active run"),
                 Line::from("  /compact               /status             Compact active root or inspect status"),
-                Line::from("  /skills                /mcp                Inspect discovered SKILL.md & MCP"),
-                Line::from("  /wb [get|set|append|resolve|del] ...       Inspect or edit whiteboard"),
+                Line::from("  /skills                /mcp                Pick a local skill / inspect MCP"),
+                Line::from("  /wb [set|append|resolve|del] KEY [TEXT] [--mention @name]..."),
                 Line::from("  /new [TEXT]            /answer ROOT_ID TEXT  New session or reply"),
                 Line::from("  /clear                 /stop               Clear feed / stop daemon"),
             ];
@@ -2358,7 +2457,7 @@ mod tests {
     }
 
     fn sample_state() -> AppState {
-        let mut state = AppState::new("team-agents".into(), "default".into(), true, SandboxMode::Direct);
+        let mut state = AppState::new("team-agents".into(), "default".into(), true);
         state.palette = RAINBOW_PALETTE;
         let root = TaskRecord::from_value(&json!({
             "id": "r1", "root": "r1", "agent": "default", "status": "done",
@@ -2474,7 +2573,7 @@ mod tests {
         let mut state = sample_state();
         let active = TaskRecord::from_value(&json!({
             "id": "r2", "root": "r2", "agent": "default", "status": "running", "kind": "root",
-            "sandbox": "read_only", "pending_steerings": 1,
+            "pending_steerings": 1,
             "usage": {"input_tokens": 4200, "cached_tokens": 3150, "output_tokens": 210, "cache_hit_rate": 0.75, "last_input_tokens": 1800},
             "plan": [{"step": "Inspect store.rs", "status": "completed"}, {"step": "Patch UI", "status": "in_progress"}],
             "live": {"phase": "running", "reasoning": "", "commentary": "Checking tree rendering", "active_tools": ["read_file"], "shell_tail": "line1"},

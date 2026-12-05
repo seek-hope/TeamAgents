@@ -1,12 +1,12 @@
 use crate::{
     context, mcp,
     model::{self, StreamEvent},
-    sandbox::SandboxMode,
     store::Store,
     tools, Result,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -26,6 +26,86 @@ const SOCKET: &str = "swarm.sock";
 const PROTOCOL: u32 = 3;
 const QUOTA_PAUSE: Duration = Duration::from_secs(30);
 const INCOMPATIBLE: &str = "incompatible session protocol; stop the old daemon with its matching client, then restart";
+const MODEL_JOBS_ENV: &str = "TEAMAGENTS_MAX_MODEL_JOBS";
+const SHELL_JOBS_ENV: &str = "TEAMAGENTS_MAX_SHELL_JOBS";
+
+/// Optional per-daemon execution slot caps. Unset means unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Limits {
+    model: Option<usize>,
+    shell: Option<usize>,
+}
+
+impl Limits {
+    fn from_env() -> Result<Self> {
+        Self::parse(std::env::var_os(MODEL_JOBS_ENV), std::env::var_os(SHELL_JOBS_ENV))
+    }
+
+    fn parse(model: Option<OsString>, shell: Option<OsString>) -> Result<Self> {
+        Ok(Self { model: parse_limit(MODEL_JOBS_ENV, model)?, shell: parse_limit(SHELL_JOBS_ENV, shell)? })
+    }
+}
+
+fn parse_limit(name: &str, raw: Option<OsString>) -> Result<Option<usize>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let text = raw.to_str().ok_or_else(|| format!("{name} must be a positive integer"))?.trim();
+    match text.parse::<usize>() {
+        Ok(limit) if limit > 0 => Ok(Some(limit)),
+        _ => Err(format!("{name} must be a positive integer (got {text:?}); unset it for unlimited")),
+    }
+}
+
+/// Execution classes that can be capped independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobClass {
+    /// Provider model turns, reporters, and automatic or manual compaction.
+    Model,
+    /// Shell and verify tool runs, which share one bounded pool.
+    Shell,
+    /// Every other tool run: unbounded but still counts as active work.
+    Other,
+}
+
+/// In-flight work owned by the daemon. A job is recorded only after its store reservation succeeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Slots {
+    limits: Limits,
+    other: usize,
+    model: usize,
+    shell: usize,
+}
+
+impl Slots {
+    fn model_available(&self) -> bool {
+        self.limits.model.is_none_or(|max| self.model < max)
+    }
+
+    fn shell_available(&self) -> bool {
+        self.limits.shell.is_none_or(|max| self.shell < max)
+    }
+
+    fn count(&mut self, class: JobClass) -> &mut usize {
+        match class {
+            JobClass::Model => &mut self.model,
+            JobClass::Shell => &mut self.shell,
+            JobClass::Other => &mut self.other,
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.model == 0 && self.shell == 0 && self.other == 0
+    }
+}
+
+fn tool_class(op: &str) -> JobClass {
+    if matches!(op, "shell" | "verify" | "run_skill_script") {
+        JobClass::Shell
+    } else {
+        JobClass::Other
+    }
+}
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -83,13 +163,67 @@ fn read_frame(stream: &UnixStream) -> Result<Value> {
     serde_json::from_slice(&buf).map_err(err)
 }
 
-fn write_frame(mut stream: &UnixStream, value: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(value).map_err(err)?;
-    if bytes.len() >= FRAME {
-        return Err("daemon frame exceeds 8 MiB".into());
+const FRAME_TOO_LARGE: &str = "daemon frame exceeds 8 MiB";
+
+struct FrameBuffer(Vec<u8>);
+
+impl Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() >= FRAME - self.0.len() {
+            return Err(io::Error::other(FRAME_TOO_LARGE));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
-    bytes.push(b'\n');
-    stream.write_all(&bytes).map_err(err)
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_frame(mut stream: &UnixStream, value: &Value) -> Result<()> {
+    let mut buffer = FrameBuffer(Vec::new());
+    serde_json::to_writer(&mut buffer, value).map_err(err)?;
+    buffer.0.push(b'\n');
+    stream.write_all(&buffer.0).map_err(err)
+}
+
+// Keep the bounded approval page intact, even when escaped previews or live output overflow the frame.
+fn write_reply(stream: &UnixStream, mut reply: Value, status_reply: bool) {
+    let Err(error) = write_frame(stream, &reply) else { return };
+    if error != FRAME_TOO_LARGE {
+        return;
+    }
+    if status_reply {
+        let status = &mut reply["value"];
+        if let Some(fields) = status.as_object_mut() {
+            for key in
+                ["tree_nodes", "leaf_results", "clarifications", "rounds", "whiteboard", "subtree_receipts", "evidence"]
+            {
+                if let Some(rows) = fields.get_mut(key).and_then(Value::as_array_mut) {
+                    let dropped = rows.len().saturating_sub(4);
+                    if dropped > 0 {
+                        rows.drain(..dropped);
+                        let count_key = format!("{key}_omitted");
+                        let omitted = fields.get(&count_key).and_then(Value::as_u64).unwrap_or_default();
+                        fields.insert(count_key, json!(omitted + dropped as u64));
+                        fields.insert(format!("{key}_truncated"), json!(true));
+                    }
+                }
+            }
+            for key in ["plan", "live", "live_children"] {
+                if fields.remove(key).is_some() {
+                    fields.insert(format!("{key}_truncated"), json!(true));
+                }
+            }
+            status["status_truncated"] = json!(true);
+            match write_frame(stream, &reply) {
+                Err(e) if e == FRAME_TOO_LARGE => (),
+                _ => return,
+            }
+        }
+    }
+    let _ = write_frame(stream, &json!({"error": error}));
 }
 
 fn timeouts(stream: &UnixStream, seconds: u64) -> Result<()> {
@@ -161,6 +295,10 @@ pub fn request_with_caps(
     // on the same connection before ever sending a mutating body.
     let mut hello = frame(&json!({"op":"hello"}));
     let op = body["op"].as_str();
+    let needs_evidence = op == Some("evidence");
+    if needs_evidence {
+        hello["query_evidence"] = json!(true);
+    }
     let needs_provider = matches!(
         op,
         Some(
@@ -188,6 +326,26 @@ pub fn request_with_caps(
     if greeting["value"]["protocol"] != PROTOCOL {
         return Err(INCOMPATIBLE.into());
     }
+    if op == Some("wb_write") && body.get("mentions").is_some() && greeting["value"]["whiteboard_mentions"] != true {
+        return Err(
+            "this daemon predates whiteboard mentions; let active work finish, then stop and reopen the session".into(),
+        );
+    }
+    if matches!(op, Some("submit" | "continue"))
+        && greeting["value"]["skill_packages"] != true
+        && body["text"].as_str().is_some_and(|text| !context::explicit_skill_ids(&loc.workspace, text).is_empty())
+    {
+        return Err(
+            "this session daemon predates explicit skill selection; let active work finish, then run teamagents stop and reopen"
+                .into(),
+        );
+    }
+    if needs_evidence && greeting["value"]["evidence"] != 1 {
+        return Err(
+            "this session daemon predates paginated evidence; let active work finish, then run teamagents stop and reopen"
+                .into(),
+        );
+    }
     if needs_provider {
         if let Some(flag) = provider_switching {
             flag.store(greeting["value"]["provider_switching"] == true, Ordering::Relaxed);
@@ -210,8 +368,7 @@ pub fn request_with_caps(
                 .into(),
         );
     }
-    let needs_codex = matches!(op, Some("steer" | "compact" | "diff" | "skills" | "mcp" | "files"))
-        || (matches!(op, Some("submit" | "continue")) && body["sandbox"].as_str() == Some("read_only"));
+    let needs_codex = matches!(op, Some("steer" | "compact" | "diff" | "skills" | "mcp" | "files"));
     if needs_codex && greeting["value"]["codex_v1"] != true {
         return Err(
             "this session daemon predates Codex parity features; let active work finish, then run teamagents stop and restart"
@@ -247,6 +404,13 @@ pub fn request_with_caps(
         return Err(error.to_owned());
     }
     reply.get("value").cloned().ok_or_else(|| "invalid daemon response".into())
+}
+
+struct McpSessions;
+impl Drop for McpSessions {
+    fn drop(&mut self) {
+        mcp::close_sessions();
+    }
 }
 
 struct SocketGuard(PathBuf);
@@ -292,9 +456,18 @@ fn append_bounded_tail(buf: &mut String, delta: &str, max_bytes: usize) {
 
 enum Completion {
     Model(String, usize, std::result::Result<model::ModelOutput, model::ModelError>),
-    ToolOp { op_id: String, task: String, op: String, result: Result<String> },
-    Compacted { task: String, head_keep: usize, tail_keep: usize, summary: String },
-    ManualCompacted { task: String, head_keep: usize, tail_keep: usize, summary: String },
+    ToolOp { op_id: String, task: String, op: String, result: Result<String>, unknown: bool },
+    Compacted { task: String, snapshot: crate::store::CompactionSnapshot, summary: String },
+}
+
+impl Completion {
+    /// The pool this completion must release, even when the result turns out to be stale.
+    fn class(&self) -> JobClass {
+        match self {
+            Completion::Model(..) | Completion::Compacted { .. } => JobClass::Model,
+            Completion::ToolOp { op, .. } => tool_class(op),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -349,10 +522,11 @@ fn launch(
     live: &LiveMap,
     tool_first: bool,
     quota_pause: &mut Option<(Instant, String)>,
+    slots: &mut Slots,
 ) -> Result<bool> {
     for tool in [tool_first, !tool_first] {
         if tool {
-            if let Some(mut job) = store.claim_tool_job()? {
+            if let Some(mut job) = store.claim_tool_job_with(slots.shell_available())? {
                 // Only the store can produce verify, from the user's original --check.
                 if job.action["op"] == "verify" {
                     job.action["op"] = json!("shell");
@@ -362,13 +536,14 @@ fn launch(
                 let op_id = job.op_id;
                 let task = job.task;
                 let action = job.action;
-                let sandbox = job.sandbox;
+                let activated_skills = job.activated_skills;
                 let op_name = action["op"].as_str().unwrap_or("tool").to_owned();
+                *slots.count(tool_class(&op_name)) += 1;
                 if let Ok(mut guard) = live.lock() {
                     let st = guard.entry(task.clone()).or_default();
                     st.phase = "tool".into();
                     st.active_tools.push(op_name.clone());
-                    if op_name == "shell" {
+                    if tool_class(&op_name) == JobClass::Shell {
                         st.shell_tail.clear();
                     }
                 }
@@ -384,14 +559,26 @@ fn launch(
                         }
                     };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        tools::execute_with_options(&workspace, &action, sandbox, Some(&chunk_fn))
-                    }))
-                    .unwrap_or_else(|_| Err("tool worker panicked".into()));
-                    notifier.send(Completion::ToolOp { op_id, task, op: op_name, result });
+                        if matches!(action["op"].as_str(), Some("read_skill" | "run_skill_script")) {
+                            tools::execute_skill(&workspace, &action, Some(&chunk_fn), &activated_skills)
+                        } else {
+                            tools::execute_with_options(&workspace, &action, Some(&chunk_fn))
+                        }
+                    }));
+                    let unknown = op_name == "mcp_call"
+                        && match &result {
+                            Ok(Err(error)) => mcp::call_outcome_unknown(error),
+                            Err(_) => true,
+                            Ok(Ok(_)) => false,
+                        };
+                    let result = result.unwrap_or_else(|_| Err("tool worker panicked".into()));
+                    notifier.send(Completion::ToolOp { op_id, task, op: op_name, result, unknown });
                 });
                 return Ok(true);
             }
-        } else if let Some(turn) = store.claim()? {
+        } else if slots.model_available() {
+            let Some(turn) = store.claim()? else { continue };
+            *slots.count(JobClass::Model) += 1;
             if let Some((until, reason)) = quota_pause.as_ref() {
                 if Instant::now() < *until {
                     notifier.send(Completion::Model(
@@ -457,12 +644,26 @@ fn launch(
     Ok(false)
 }
 
+fn spawn_compaction_job(job: crate::store::CompactionJob, notifier: &Notifier, slots: &mut Slots) {
+    let notifier = notifier.clone();
+    // Reuses the released model slot so compaction never exceeds concurrency caps.
+    debug_assert!(slots.model_available(), "compaction must reuse the released model slot");
+    *slots.count(JobClass::Model) += 1;
+    thread::spawn(move || {
+        let summary = std::panic::catch_unwind(|| {
+            model::compact_history(&job.agent, &job.task, &job.middle, job.settings.as_ref())
+        })
+        .unwrap_or_else(|_| model::fallback_compact(&job.middle));
+        notifier.send(Completion::Compacted { task: job.task, snapshot: job.snapshot, summary });
+    });
+}
+
 fn settle(
     store: &mut Store,
     done: Completion,
     notifier: &Notifier,
     live: &LiveMap,
-    active: &mut usize,
+    slots: &mut Slots,
     quota_pause: &mut Option<(Instant, String)>,
 ) -> Result<()> {
     match &done {
@@ -489,14 +690,10 @@ fn settle(
                 return Ok(());
             }
         }
-        Completion::Compacted { task, .. } => {
-            if store.discard_late_completion(task)? {
-                return Ok(());
-            }
-        }
-        Completion::ManualCompacted { .. } => {}
+        Completion::Compacted { .. } => {}
     }
     match done {
+        Completion::ToolOp { op_id, unknown: true, .. } => store.mark_mcp_unknown(&op_id),
         Completion::ToolOp { op_id, result, .. } => {
             store.tool_result_op(&op_id, result.as_deref().map_err(String::as_str))
         }
@@ -506,32 +703,26 @@ fn settle(
             store.fail_quota(&id, &e)
         }
         Completion::Model(id, _, Err(model::ModelError::InvalidAction(e))) => store.reject_action(&id, &e),
-        Completion::Model(id, _, Err(model::ModelError::NeedsCompaction(reason))) => {
-            if let Some(job) = store.prepare_compaction(&id)? {
-                let notifier = notifier.clone();
-                *active += 1;
-                thread::spawn(move || {
-                    let summary = std::panic::catch_unwind(|| {
-                        model::compact_history(&job.agent, &job.task, &job.middle, job.settings.as_ref())
-                    })
-                    .unwrap_or_else(|_| model::fallback_compact(&job.middle));
-                    notifier.send(Completion::Compacted {
-                        task: job.task,
-                        head_keep: job.head_keep,
-                        tail_keep: job.tail_keep,
-                        summary,
-                    });
-                });
+        Completion::Model(id, _, Err(model::ModelError::NeedsObservationMasking(reason))) => {
+            if store.apply_observation_masking(&id)? {
+                Ok(())
+            } else if let Some(job) = store.prepare_compaction(&id)? {
+                spawn_compaction_job(job, notifier, slots);
                 Ok(())
             } else {
                 store.fail(&id, &reason)
             }
         }
-        Completion::Compacted { task, head_keep, tail_keep, summary } => {
-            store.apply_compaction(&task, head_keep, tail_keep, &summary)
+        Completion::Model(id, _, Err(model::ModelError::NeedsCompaction(reason))) => {
+            if let Some(job) = store.prepare_compaction(&id)? {
+                spawn_compaction_job(job, notifier, slots);
+                Ok(())
+            } else {
+                store.fail(&id, &reason)
+            }
         }
-        Completion::ManualCompacted { task, head_keep, tail_keep, summary } => {
-            store.apply_manual_compaction(&task, head_keep, tail_keep, &summary)
+        Completion::Compacted { task, snapshot, summary } => {
+            store.apply_compaction(&task, &snapshot, &summary).map(|_| ())
         }
         Completion::Model(id, history_bytes, Ok(output)) => {
             if let Some(usage) = &output.usage {
@@ -607,6 +798,15 @@ fn configure_model(store: &mut Store, body: &Value) -> Result<Value> {
     }))
 }
 
+fn reject_removed_sandbox(b: &Value) -> Result<()> {
+    if b.get("staged").and_then(Value::as_bool) == Some(true)
+        || b.get("sandbox").filter(|v| !v.is_null()).is_some_and(|v| v.as_str() != Some("direct"))
+    {
+        return Err("sandbox modes were removed; TeamAgents runs directly in the local environment".into());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     store: &mut Store,
@@ -615,7 +815,7 @@ fn dispatch(
     frame: &Value,
     live: &LiveMap,
     notifier: &Notifier,
-    active: &mut usize,
+    slots: &mut Slots,
 ) -> Result<(Value, bool)> {
     if frame["protocol"] != PROTOCOL {
         return Err(INCOMPATIBLE.into());
@@ -624,62 +824,44 @@ fn dispatch(
         return Err("session belongs to another workspace".into());
     }
     let b = &frame["body"];
-    let parse_sandbox = |b: &Value| -> Result<SandboxMode> {
-        match b.get("sandbox").and_then(Value::as_str) {
-            Some(s) => SandboxMode::parse(s),
-            None => Ok(if b.get("staged").and_then(Value::as_bool).unwrap_or(false) {
-                SandboxMode::Staged
-            } else {
-                SandboxMode::Direct
-            }),
-        }
-    };
     let value = match field(b, "op")? {
         "submit" => {
+            reject_removed_sandbox(b)?;
             let agent = field(b, "agent")?;
             let prompt = field(b, "text")?;
             let check = b.get("check").filter(|v| !v.is_null()).map(|_| field(b, "check")).transpose()?;
             let review = b["review"].as_bool().ok_or("expected boolean review policy")?;
-            let sandbox = parse_sandbox(b)?;
             let provider = effective_provider(store)?;
             let settings = store.model_settings(&provider, model::default_model_for(&provider).as_deref())?;
             let mcp_names = mcp::configured_server_names();
-            let ctx = context::build_root_context_prefix(workspace_path, sandbox, &mcp_names);
-            let id =
-                store.submit_with_full_options(agent, prompt, check, review, sandbox, &settings, ctx.as_deref())?;
+            let (ctx, activated) = context::build_root_context_prefix(workspace_path, &mcp_names, prompt)?;
+            let id = store.submit_with_skills(agent, prompt, check, review, &settings, ctx.as_deref(), &activated)?;
             json!({"id":id})
         }
         "continue" => {
+            reject_removed_sandbox(b)?;
             let id = field(b, "id")?;
             let prompt = field(b, "text")?;
             let check = b.get("check").filter(|v| !v.is_null()).map(|_| field(b, "check")).transpose()?;
             let review = b["review"].as_bool().ok_or("expected boolean review policy")?;
-            let sandbox = parse_sandbox(b)?;
             let provider = effective_provider(store)?;
             let settings = store.model_settings(&provider, model::default_model_for(&provider).as_deref())?;
+            let (ctx, activated) = context::build_continue_context(workspace_path, prompt)?;
             let (root, node) =
-                store.continue_tree_with_full_options(id, prompt, check, review, sandbox, &settings, None)?;
+                store.continue_tree_with_skills(id, prompt, check, review, &settings, ctx.as_deref(), &activated)?;
             json!({"id":root, "node":node})
         }
         "steer" => store.steer(field(b, "id")?, field(b, "text")?)?,
         "compact" => {
+            if !slots.model_available() {
+                return Err(format!(
+                    "model capacity is busy ({MODEL_JOBS_ENV}); retry compact after active work finishes"
+                ));
+            }
             let job = store.prepare_manual_compaction(field(b, "id")?)?;
             let task_id = job.task.clone();
             let count = job.middle.len();
-            let notifier = notifier.clone();
-            *active += 1;
-            thread::spawn(move || {
-                let summary = std::panic::catch_unwind(|| {
-                    model::compact_history(&job.agent, &job.task, &job.middle, job.settings.as_ref())
-                })
-                .unwrap_or_else(|_| model::fallback_compact(&job.middle));
-                notifier.send(Completion::ManualCompacted {
-                    task: job.task,
-                    head_keep: job.head_keep,
-                    tail_keep: job.tail_keep,
-                    summary,
-                });
-            });
+            spawn_compaction_job(job, notifier, slots);
             json!({"ok": true, "task": task_id, "messages": count})
         }
         "diff" => {
@@ -701,7 +883,15 @@ fn dispatch(
             let mode = b.get("mode").and_then(Value::as_str).unwrap_or("set");
             let kind = b.get("kind").filter(|v| !v.is_null()).map(|_| field(b, "kind")).transpose()?;
             let content = b.get("content").filter(|v| !v.is_null()).map(|_| field(b, "content")).transpose()?;
-            store.user_wb_write(id, key, mode, kind, content)?
+            let expected_version = match b.get("expected_version") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or("expected_version must be a non-negative integer")?,
+                ),
+            };
+            store.user_wb_write(id, key, mode, kind, content, expected_version, &b["mentions"])?
         }
         "model" => configure_model(store, b)?,
         "providers" => {
@@ -726,7 +916,13 @@ fn dispatch(
         "tasks" => store.tasks()?,
         "status" => {
             let id = field(b, "id")?;
-            let mut task = store.task(id)?;
+            let mut task = match b.get("pending_approval_cursor") {
+                Some(cursor) if !cursor.is_null() => {
+                    let after = cursor.as_i64().filter(|&n| n >= 0).ok_or("invalid pending_approval_cursor")?;
+                    store.task_page(id, after)?
+                }
+                _ => store.task(id)?,
+            };
             if let Ok(guard) = live.lock() {
                 let target_id = task["active_root"].as_str().unwrap_or(id);
                 if let Some(st) = guard.get(target_id).or_else(|| guard.get(id)) {
@@ -750,6 +946,11 @@ fn dispatch(
             }
             task
         }
+        "evidence" => {
+            let id = field(b, "id")?;
+            let cursor = b.get("cursor").map(|_| field(b, "cursor")).transpose()?;
+            store.evidence_page(id, cursor)?
+        }
         "answer" => {
             store.answer(field(b, "id")?, field(b, "text")?)?;
             json!({"ok":true})
@@ -766,7 +967,7 @@ fn dispatch(
             store.approve(field(b, "id")?, b["op"] == "approve")?;
             json!({"ok":true})
         }
-        "stop" if *active == 0 => return Ok((json!({"ok":true}), true)),
+        "stop" if slots.idle() => return Ok((json!({"ok":true}), true)),
         "stop" => return Err("work is in flight; retry stop after the current operation".into()),
         _ => return Err("unknown user operation".into()),
     };
@@ -774,6 +975,8 @@ fn dispatch(
 }
 
 pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
+    // Optional concurrency caps are validated before the daemon accepts any work.
+    let limits = Limits::from_env()?;
     // Set before starting any threads. SQLite sidecars and the control socket are private.
     unsafe {
         libc::umask(0o077);
@@ -809,6 +1012,8 @@ pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
     }
     let mut store = Store::open(&db)?;
     store.bind_workspace(&loc.workspace)?;
+    mcp::set_workspace(&loc.workspace)?;
+    let sessions = McpSessions;
     store.recover()?;
     let socket = loc.socket();
     match fs::symlink_metadata(&socket) {
@@ -827,15 +1032,16 @@ pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let notifier = Notifier { tx, wake: Arc::new(wake_tx) };
     let live: LiveMap = Arc::new(Mutex::new(HashMap::new()));
-    let mut active = 0;
+    let mut slots = Slots { limits, ..Slots::default() };
     let mut tool_first = true;
     let mut wake = true; // Also check persisted queues immediately after recovery.
     let mut quota_pause: Option<(Instant, String)> = None;
     loop {
         drain_wake(&mut wake_rx);
         for done in rx.try_iter() {
-            active -= 1;
-            settle(&mut store, done, &notifier, &live, &mut active, &mut quota_pause)?;
+            // Release the class slot first so stale completions and quota failures free capacity too.
+            *slots.count(done.class()) -= 1;
+            settle(&mut store, done, &notifier, &live, &mut slots, &mut quota_pause)?;
             wake = true;
         }
         // Bound each batch so a busy client cannot starve the agents.
@@ -851,12 +1057,16 @@ pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
                 Err(e) => return Err(err(e)),
             };
             timeouts(&stream, 2)?;
+            let mut status_reply = false;
             let result: Result<(Value, bool)> = (|| {
                 let hello = read_frame(&stream)?;
                 if hello["protocol"] != PROTOCOL || hello["body"]["op"] != "hello" {
                     return Err(INCOMPATIBLE.into());
                 }
                 let mut welcome = json!({"protocol":PROTOCOL});
+                welcome["evidence"] = json!(1);
+                welcome["skill_packages"] = json!(true);
+                welcome["whiteboard_mentions"] = json!(true);
                 if hello["query_provider"] == true {
                     welcome["provider"] = json!(effective_provider_raw(&store)?);
                     welcome["model_settings"] = json!(true);
@@ -866,8 +1076,9 @@ pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
                 }
                 write_frame(&stream, &json!({"value":welcome}))?;
                 let frame = read_frame(&stream)?;
+                status_reply = frame["body"]["op"] == "status";
                 let result =
-                    dispatch(&mut store, &loc.workspace, &workspace_identity, &frame, &live, &notifier, &mut active)?;
+                    dispatch(&mut store, &loc.workspace, &workspace_identity, &frame, &live, &notifier, &mut slots)?;
                 if matches!(frame["body"]["op"].as_str(), Some("submit" | "continue")) {
                     quota_pause = None;
                 }
@@ -882,6 +1093,7 @@ pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
                 Err(e) => (json!({"error":e}), false),
             };
             if stop {
+                drop(sessions);
                 drop(_socket_guard);
                 drop(listener);
                 drop(store);
@@ -889,18 +1101,13 @@ pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
                 let _ = write_frame(&stream, &reply);
                 return Ok(());
             }
-            if let Err(e) = write_frame(&stream, &reply) {
-                if e == "daemon frame exceeds 8 MiB" {
-                    let _ = write_frame(&stream, &json!({"error":e}));
-                }
-            }
+            write_reply(&stream, reply, status_reply);
         }
         while wake {
-            if !launch(&mut store, &loc.workspace, &notifier, &live, tool_first, &mut quota_pause)? {
+            if !launch(&mut store, &loc.workspace, &notifier, &live, tool_first, &mut quota_pause, &mut slots)? {
                 wake = false;
                 break;
             }
-            active += 1;
             tool_first = !tool_first;
         }
         if !batch_full && !wake {
@@ -912,6 +1119,22 @@ pub fn serve(session: &Path, workspace: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_status_preserves_actionable_approval_page_on_wire() {
+        let approvals =
+            json!([{"task":"child","approval_id":"a","action":{"op":"shell","command":"x".repeat(2*1024*1024)}}]);
+        let reply = json!({"value":{"id":"root","status":"waiting","verification":"pending","live":{"output":"e".repeat(FRAME)},
+            "pending_approvals":approvals,"pending_approval_cursor":17}});
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || write_reply(&writer, reply, true));
+        let received = read_frame(&reader).unwrap();
+        peer.join().unwrap();
+        assert_eq!(received["value"]["pending_approvals"], approvals);
+        assert_eq!(received["value"]["pending_approval_cursor"], 17);
+        assert_eq!(received["value"]["verification"], "pending");
+        assert_eq!(received["value"]["status_truncated"], true);
+    }
 
     #[test]
     fn notifier_wakes_blocked_poll_without_sleep_latency() {
@@ -932,6 +1155,7 @@ mod tests {
                 task: "t1".into(),
                 op: "shell".into(),
                 result: Ok("done".into()),
+                unknown: false,
             });
         });
         let start = Instant::now();
@@ -945,5 +1169,21 @@ mod tests {
         assert!(elapsed < Duration::from_millis(100), "poll took {elapsed:?}");
         worker.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limits_are_optional_and_must_be_positive_integers() {
+        use std::os::unix::ffi::OsStringExt;
+
+        assert_eq!(Limits::parse(None, None).unwrap(), Limits::default());
+        assert_eq!(
+            Limits::parse(Some("3".into()), Some("1".into())).unwrap(),
+            Limits { model: Some(3), shell: Some(1) }
+        );
+        for raw in ["", "  ", "0", "-1", "1.5", "many", "9999999999999999999999999999999999"] {
+            assert!(Limits::parse(Some(raw.into()), None).unwrap_err().contains(MODEL_JOBS_ENV));
+            assert!(Limits::parse(None, Some(raw.into())).unwrap_err().contains(SHELL_JOBS_ENV));
+        }
+        assert!(Limits::parse(None, Some(OsString::from_vec(vec![0xff]))).is_err());
     }
 }

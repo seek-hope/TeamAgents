@@ -43,27 +43,10 @@ pub(crate) const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "/review",
         usage: "/review [on|off|code [REF]]",
-        summary: "Toggle --review policy or launch read-only code review",
+        summary: "Toggle --review policy or launch code review",
         add_space: false,
     },
-    SlashSpec {
-        name: "/sandbox",
-        usage: "/sandbox [direct|staged|read-only]",
-        summary: "Inspect or set workspace sandbox mode",
-        add_space: false,
-    },
-    SlashSpec {
-        name: "/staged",
-        usage: "/staged [on|off]",
-        summary: "Toggle copy-on-exit staged shell isolation (default: direct)",
-        add_space: false,
-    },
-    SlashSpec {
-        name: "/plan",
-        usage: "/plan TEXT",
-        summary: "Run a read-only planning pass using update_plan",
-        add_space: true,
-    },
+    SlashSpec { name: "/plan", usage: "/plan TEXT", summary: "Run a planning pass using update_plan", add_space: true },
     SlashSpec {
         name: "/diff",
         usage: "/diff [REF]",
@@ -88,11 +71,16 @@ pub(crate) const SLASH_COMMANDS: &[SlashSpec] = &[
         summary: "Show provider, tokens, cache hit rate & MCP status",
         add_space: false,
     },
-    SlashSpec { name: "/skills", usage: "/skills", summary: "List discovered local SKILL.md skills", add_space: false },
+    SlashSpec {
+        name: "/skills",
+        usage: "/skills",
+        summary: "Choose a skill to insert into the prompt",
+        add_space: false,
+    },
     SlashSpec { name: "/mcp", usage: "/mcp", summary: "Inspect configured MCP servers", add_space: false },
     SlashSpec {
         name: "/wb",
-        usage: "/wb [KEY TEXT|append KEY TEXT|resolve KEY|delete KEY]",
+        usage: "/wb [[set|append|resolve|delete] KEY [TEXT] [--mention @name]...]",
         summary: "Open 5 Board or post/resolve a collaborative whiteboard note",
         add_space: false,
     },
@@ -119,10 +107,10 @@ pub(crate) fn matching_commands(input: &str) -> Vec<&'static SlashSpec> {
     SLASH_COMMANDS.iter().filter(|spec| spec.name.starts_with(input)).collect()
 }
 
-pub(crate) fn active_at_mention(input: &str, cursor: usize) -> Option<(usize, usize, &str)> {
+pub(crate) fn active_mention_token(input: &str, cursor: usize, marker: char) -> Option<(usize, usize, &str)> {
     let cursor = cursor.min(input.len());
     let before = input.get(..cursor)?;
-    let at_rel = before.rfind('@')?;
+    let at_rel = before.rfind(marker)?;
     if at_rel > 0 {
         let prev = before[..at_rel].chars().next_back()?;
         if !prev.is_whitespace() {
@@ -543,7 +531,7 @@ mod tests {
 
         let files = vec!["src/main.rs".into(), "src/model/responses.rs".into(), "README.md".into()];
         let text = "check @resp please";
-        let (s, e, q) = active_at_mention(text, 11).unwrap();
+        let (s, e, q) = active_mention_token(text, 11, '@').unwrap();
         assert_eq!((s, e, q), (6, 11, "resp"));
         let picked = matching_files(q, &files, 5);
         assert_eq!(picked, vec!["src/model/responses.rs"]);

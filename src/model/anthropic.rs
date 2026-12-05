@@ -1,10 +1,10 @@
 //! Anthropic Messages API transport (`TEAMAGENTS_PROVIDER=anthropic`).
 use super::{
     checked_post_request, decode_action, decode_tool_call_str, decode_tool_call_value, is_context_overflow_payload,
-    is_quota_exceeded_payload, is_retryable_status, needs_leading_assignment, note_rate_limit, pack_action_meta,
-    parse_history, read_stream_with_lines, request_limit, retry_delay, send_with_redirects, system_prompt, tool_specs,
-    validate_action_batch, wait_rate_limit, AuthHeader, HistoryItem, ModelAction, ModelError, ModelOutput,
-    ModelSettings, StreamCallback, StreamEvent, UsageStats, HTTP_MAX_ATTEMPTS, HTTP_RETRY_BASE, LIMIT, STREAM_LIMIT,
+    is_quota_exceeded_payload, is_retryable_status, needs_leading_assignment, note_rate_limit, parse_history,
+    read_stream_with_lines, request_limit, retry_delay, send_with_redirects, system_prompt_for, tool_output,
+    tool_specs, wait_rate_limit, AuthHeader, HistoryItem, ModelAction, ModelError, ModelOutput, ModelSettings,
+    StreamCallback, StreamEvent, TurnTools, UsageStats, HTTP_MAX_ATTEMPTS, HTTP_RETRY_BASE, LIMIT, STREAM_LIMIT,
     TIMEOUT,
 };
 use crate::{protocol::TurnKind, Result};
@@ -93,9 +93,10 @@ pub(super) fn body(
     agent: &str,
     task: &str,
     history: &[Value],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     override_max: Option<u32>,
 ) -> Result<Vec<u8>> {
+    let kind = turn.kind;
     let (max_bytes, too_big) = request_limit(kind);
     let mut size = agent.len().saturating_add(task.len()).saturating_add(model.len());
     if size > max_bytes {
@@ -200,23 +201,39 @@ pub(super) fn body(
             json!({"role": role, "content": blocks})
         })
         .collect();
-    // Rolling cache breakpoint on the final content block keeps multi-turn prefixes cached.
-    if let Some(last_block) =
-        messages.last_mut().and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut).and_then(|c| c.last_mut())
-    {
-        last_block["cache_control"] = json!({"type": "ephemeral"});
+    // Prompt caching: mark system, final tool, penultimate non-thinking block, and final non-thinking block
+    // (never mark `thinking` or `redacted_thinking` blocks).
+    let non_thinking: Vec<(usize, usize)> = messages
+        .iter()
+        .enumerate()
+        .flat_map(|(mi, m)| {
+            m.get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flat_map(move |blocks| blocks.iter().enumerate().map(move |(bi, b)| (mi, bi, b)))
+        })
+        .filter(|(_, _, b)| !matches!(b.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking")))
+        .map(|(mi, bi, _)| (mi, bi))
+        .collect();
+    if let Some(&(mi, bi)) = non_thinking.last() {
+        messages[mi]["content"][bi]["cache_control"] = json!({"type": "ephemeral"});
+    }
+    if non_thinking.len() >= 2 {
+        let (mi, bi) = non_thinking[non_thinking.len() - 2];
+        messages[mi]["content"][bi]["cache_control"] = json!({"type": "ephemeral"});
     }
 
-    let mut tools: Vec<Value> = tool_specs(kind)
+    let mut tools: Vec<Value> = tool_specs(turn)
         .into_iter()
         .map(|s| json!({"name": s.name, "description": s.description, "input_schema": s.parameters}))
         .collect();
     if let Some(last_tool) = tools.last_mut() {
         last_tool["cache_control"] = json!({"type": "ephemeral"});
     }
+    let system_prompt_text = system_prompt_for(turn);
     let system_blocks = vec![json!({
         "type": "text",
-        "text": system_prompt(kind),
+        "text": system_prompt_text,
         "cache_control": {"type": "ephemeral"}
     })];
     let mut tool_choice = json!({
@@ -327,25 +344,12 @@ fn merge_anthropic_usage(acc: &mut Option<Value>, patch: Option<Value>) {
     }
 }
 
-fn build_anthropic_batch_meta(thinking_blocks: Vec<Value>, actions: &[ModelAction]) -> Option<Value> {
-    let mut map = serde_json::Map::new();
-    if !thinking_blocks.is_empty() {
-        map.insert("thinking_blocks".into(), Value::Array(thinking_blocks));
+fn thinking_meta(blocks: Vec<Value>) -> serde_json::Map<String, Value> {
+    let mut meta = serde_json::Map::new();
+    if !blocks.is_empty() {
+        meta.insert("thinking_blocks".into(), Value::Array(blocks));
     }
-    pack_action_meta(actions, map)
-}
-
-fn finish_anthropic_output(
-    actions: Vec<ModelAction>,
-    kind: TurnKind,
-    thinking_blocks: Vec<Value>,
-    commentary: Option<String>,
-    reasoning_summary: Option<String>,
-    usage: Option<UsageStats>,
-) -> std::result::Result<ModelOutput, ModelError> {
-    let actions = validate_action_batch(actions, kind)?;
-    let meta = build_anthropic_batch_meta(thinking_blocks, &actions);
-    Ok(ModelOutput { actions, commentary, reasoning_summary, meta, usage })
+    meta
 }
 
 enum SseDecodeErr {
@@ -353,11 +357,17 @@ enum SseDecodeErr {
     ProviderEvent { err_type: Option<String>, raw_json: String },
 }
 
-fn check_stop_reason(reason: Option<&str>) -> std::result::Result<(), ModelError> {
+fn check_stop_reason(reason: Option<&str>, kind: TurnKind) -> std::result::Result<(), ModelError> {
     match reason {
         None | Some("end_turn" | "stop_sequence" | "tool_use") => Ok(()),
         Some("max_tokens") => {
-            Err(ModelError::Fatal("model output truncated by provider token limit; no action accepted".into()))
+            if kind == TurnKind::Reporter {
+                Err(ModelError::Fatal("model output truncated by provider token limit; no action accepted".into()))
+            } else {
+                Err(ModelError::InvalidAction(
+                    "model output truncated by max_tokens before completing the tool call; retry with a smaller edit, chunked write, or concise action".into(),
+                ))
+            }
         }
         Some("refusal" | "pause_turn") => Err(ModelError::InvalidAction(TEXT_ONLY.into())),
         Some(other) => {
@@ -366,7 +376,8 @@ fn check_stop_reason(reason: Option<&str>) -> std::result::Result<(), ModelError
     }
 }
 
-fn decode_sse(stream: &str, kind: TurnKind) -> std::result::Result<ModelOutput, SseDecodeErr> {
+fn decode_sse(stream: &str, turn: TurnTools<'_>) -> std::result::Result<ModelOutput, SseDecodeErr> {
+    let kind = turn.kind;
     let mut events = Vec::new();
     let mut data = String::new();
     let mut name = None;
@@ -578,7 +589,7 @@ fn decode_sse(stream: &str, kind: TurnKind) -> std::result::Result<ModelOutput, 
             "Anthropic stream ended without message_stop; no action accepted".into(),
         )));
     }
-    check_stop_reason(stop_reason.as_deref()).map_err(SseDecodeErr::Model)?;
+    check_stop_reason(stop_reason.as_deref(), kind).map_err(SseDecodeErr::Model)?;
     let mut thinking_blocks = Vec::new();
     let mut thinking_texts = Vec::new();
     let mut tool_uses = Vec::new();
@@ -610,27 +621,27 @@ fn decode_sse(stream: &str, kind: TurnKind) -> std::result::Result<ModelOutput, 
         for (tid, tname, input_json, initial_input) in tool_uses {
             let has_raw = !input_json.trim().is_empty();
             let action = if has_raw {
-                decode_tool_call_str(&tname, &input_json, kind)
+                decode_tool_call_str(&tname, &input_json, turn)
             } else {
-                decode_tool_call_value(&tname, initial_input.unwrap_or_else(|| json!({})), kind)
+                decode_tool_call_value(&tname, initial_input.unwrap_or_else(|| json!({})), turn)
             }
             .map_err(SseDecodeErr::Model)?;
-            actions.push(ModelAction {
-                action,
-                call_id: tid,
-                fc_id: None,
-                raw_arguments: has_raw.then_some(input_json),
-            });
+            actions.push((
+                tname,
+                ModelAction { action, call_id: tid, fc_id: None, raw_arguments: has_raw.then_some(input_json) },
+            ));
         }
         let commentary = (!text.trim().is_empty()).then(|| text.trim().to_owned());
-        return finish_anthropic_output(actions, kind, thinking_blocks, commentary, reasoning_summary, usage)
+        return tool_output(actions, kind, thinking_meta(thinking_blocks), usage)
+            .map(|out| out.with_text(commentary, reasoning_summary))
             .map_err(SseDecodeErr::Model);
     }
     if !saw_text_block {
         return Err(SseDecodeErr::Model(ModelError::InvalidAction(TEXT_ONLY.into())));
     }
     let action = decode_action(&text, kind).map_err(SseDecodeErr::Model)?;
-    let meta = build_anthropic_batch_meta(thinking_blocks, &[]);
+    let meta = thinking_meta(thinking_blocks);
+    let meta = (!meta.is_empty()).then_some(Value::Object(meta));
     Ok(ModelOutput::single(action, meta, usage).with_text(None, reasoning_summary))
 }
 
@@ -675,9 +686,10 @@ fn redacted_error(
 
 pub(super) fn decode_json_response_for(
     bytes: &[u8],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     key_env: &str,
 ) -> std::result::Result<ModelOutput, ModelError> {
+    let kind = turn.kind;
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| ModelError::Fatal(INVALID.into()))?;
     if raw["type"] == "error" || raw.get("error").is_some_and(|e| !e.is_null()) {
         let err_type = raw.pointer("/error/type").and_then(Value::as_str);
@@ -686,7 +698,7 @@ pub(super) fn decode_json_response_for(
     if raw["type"] != "message" || raw["role"] != "assistant" {
         return Err(ModelError::Fatal(INVALID.into()));
     }
-    check_stop_reason(raw["stop_reason"].as_str())?;
+    check_stop_reason(raw["stop_reason"].as_str(), kind)?;
     let usage = parse_anthropic_usage(raw.get("usage"));
     let content = raw["content"].as_array().ok_or_else(|| ModelError::Fatal(INVALID.into()))?;
     let mut text = String::new();
@@ -735,23 +747,25 @@ pub(super) fn decode_json_response_for(
     if !tool_uses.is_empty() {
         let mut actions = Vec::with_capacity(tool_uses.len());
         for (tid, name, input) in tool_uses {
-            let action = decode_tool_call_value(&name, input, kind)?;
-            actions.push(ModelAction { action, call_id: tid, fc_id: None, raw_arguments: None });
+            let action = decode_tool_call_value(&name, input, turn)?;
+            actions.push((name, ModelAction { action, call_id: tid, fc_id: None, raw_arguments: None }));
         }
         let commentary = (!text.trim().is_empty()).then(|| text.trim().to_owned());
-        return finish_anthropic_output(actions, kind, thinking_blocks, commentary, reasoning_summary, usage);
+        return tool_output(actions, kind, thinking_meta(thinking_blocks), usage)
+            .map(|out| out.with_text(commentary, reasoning_summary));
     }
     if !saw_text {
         return Err(ModelError::InvalidAction(TEXT_ONLY.into()));
     }
     let action = decode_action(&text, kind)?;
-    let meta = build_anthropic_batch_meta(thinking_blocks, &[]);
+    let meta = thinking_meta(thinking_blocks);
+    let meta = (!meta.is_empty()).then_some(Value::Object(meta));
     Ok(ModelOutput::single(action, meta, usage).with_text(None, reasoning_summary))
 }
 
 #[cfg(test)]
 pub(super) fn decode_json_response(bytes: &[u8], kind: TurnKind) -> std::result::Result<ModelOutput, ModelError> {
-    decode_json_response_for(bytes, kind, "ANTHROPIC_API_KEY")
+    decode_json_response_for(bytes, kind.into(), "ANTHROPIC_API_KEY")
 }
 
 enum RetryErr {
@@ -800,12 +814,13 @@ fn emit_anthropic_stream_line(line: &str, on_stream: Option<StreamCallback<'_>>)
 
 fn handle_outcome(
     outcome: std::result::Result<ureq::Response, ureq::Error>,
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     attempt: usize,
     retry_base: Duration,
     key_env: &str,
     on_stream: Option<StreamCallback<'_>>,
 ) -> std::result::Result<ModelOutput, RetryErr> {
+    let kind = turn.kind;
     let resp = match outcome {
         Ok(r) if (200..300).contains(&r.status()) => r,
         Ok(r) | Err(ureq::Error::Status(_, r)) => {
@@ -864,7 +879,7 @@ fn handle_outcome(
         let first = text.lines().find(|line| !line.is_empty()).unwrap_or("");
         let framed = ["event:", "data:", ":"].iter().any(|prefix| first.starts_with(prefix));
         if media.as_deref() == Some("text/event-stream") || (media.as_deref() != Some("text/html") && framed) {
-            return decode_sse(text, kind).map_err(|err| match err {
+            return decode_sse(text, turn).map_err(|err| match err {
                 SseDecodeErr::Model(m) => RetryErr::Done(m),
                 SseDecodeErr::ProviderEvent { err_type, raw_json } => {
                     if kind != TurnKind::Reporter && is_context_overflow_payload(raw_json.as_bytes()) {
@@ -889,7 +904,7 @@ fn handle_outcome(
             });
         }
         if media.as_deref() == Some("application/json") || text.trim_start().starts_with('{') {
-            return decode_json_response_for(&raw, kind, key_env).map_err(RetryErr::Done);
+            return decode_json_response_for(&raw, turn, key_env).map_err(RetryErr::Done);
         }
     }
     Err(RetryErr::Done(ModelError::Fatal("Anthropic HTTP 200: expected event stream or JSON response".into())))
@@ -901,7 +916,7 @@ pub(super) fn transact_with_retry_for(
     key: Option<&str>,
     timeout: Duration,
     bytes: &[u8],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     retry_base: Duration,
     env_names: (&str, &str),
     on_stream: Option<StreamCallback<'_>>,
@@ -919,7 +934,7 @@ pub(super) fn transact_with_retry_for(
                 .set("Accept", "text/event-stream, application/json"))
         })
         .map_err(ModelError::Fatal)?;
-        match handle_outcome(outcome, kind, attempt, retry_base, key_env, on_stream) {
+        match handle_outcome(outcome, turn, attempt, retry_base, key_env, on_stream) {
             Ok(out) => return Ok(out),
             Err(RetryErr::Retryable(delay)) => thread::sleep(delay),
             Err(RetryErr::Done(err)) => return Err(err),
@@ -942,7 +957,7 @@ pub(super) fn transact_with_retry(
         key,
         timeout,
         bytes,
-        kind,
+        kind.into(),
         retry_base,
         ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"),
         None,
@@ -957,7 +972,7 @@ pub(super) fn complete_for(
     agent: &str,
     task: &str,
     history: &[Value],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     env_names: (&str, &str),
     max_override: Option<u32>,
     on_stream: Option<StreamCallback<'_>>,
@@ -966,8 +981,8 @@ pub(super) fn complete_for(
         ModelError::Fatal("set TEAMAGENTS_MODEL or select an Anthropic model with /model MODEL".into())
     })?;
     let bytes =
-        body(model, settings.effort.as_deref(), agent, task, history, kind, max_override).map_err(ModelError::Fatal)?;
-    transact_with_retry_for(base, key, TIMEOUT, &bytes, kind, HTTP_RETRY_BASE, env_names, on_stream)
+        body(model, settings.effort.as_deref(), agent, task, history, turn, max_override).map_err(ModelError::Fatal)?;
+    transact_with_retry_for(base, key, TIMEOUT, &bytes, turn, HTTP_RETRY_BASE, env_names, on_stream)
 }
 
 #[cfg(test)]
@@ -996,7 +1011,7 @@ mod tests {
             json!({"role":"user","content":r#"{"tool":"read_file","ok":true,"result":"data"}"#}),
             json!({"role":"user","content":"Continue task t1."}),
         ];
-        let raw = body("claude-sonnet-4-5", Some("high"), "w1", "t1", &history, TurnKind::Node, None).unwrap();
+        let raw = body("claude-sonnet-4-5", Some("high"), "w1", "t1", &history, TurnKind::Node.into(), None).unwrap();
         let v: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["thinking"], json!({"type":"enabled","budget_tokens":16384}));
         assert_eq!(v["max_tokens"], 32768);
@@ -1027,18 +1042,19 @@ mod tests {
             json!({"role":"user","content":r#"{"tool":"read_file","ok":true,"result":"data"}"#}),
         ];
         let signed_raw =
-            body("claude-sonnet-4-5", Some("high"), "w1", "t1", &signed_history, TurnKind::Node, None).unwrap();
+            body("claude-sonnet-4-5", Some("high"), "w1", "t1", &signed_history, TurnKind::Node.into(), None).unwrap();
         let signed_v: Value = serde_json::from_slice(&signed_raw).unwrap();
         assert_eq!(
             signed_v["messages"][1]["content"],
             json!([
                 {"type":"thinking","thinking":"plan","signature":"sig123"},
-                {"type":"tool_use","id":"tu_signed","name":"read_file","input":{"path":"a"}}
+                {"type":"tool_use","id":"tu_signed","name":"read_file","input":{"path":"a"},"cache_control":{"type":"ephemeral"}}
             ])
         );
+        assert!(signed_v["messages"][1]["content"][0].get("cache_control").is_none());
 
         // When extended thinking is disabled (`effort = None`), tool turns replay as `tool_use` + `tool_result`.
-        let native_raw = body("claude-sonnet-4-5", None, "w1", "t1", &history, TurnKind::Node, None).unwrap();
+        let native_raw = body("claude-sonnet-4-5", None, "w1", "t1", &history, TurnKind::Node.into(), None).unwrap();
         let native_v: Value = serde_json::from_slice(&native_raw).unwrap();
         let native_msgs = native_v["messages"].as_array().unwrap();
         assert_eq!(native_msgs.len(), 3);
@@ -1051,18 +1067,19 @@ mod tests {
         assert_eq!(
             native_msgs[2]["content"],
             json!([
-                {"type":"tool_result","tool_use_id":"call_1","content":history[2]["content"]},
+                {"type":"tool_result","tool_use_id":"call_1","content":history[2]["content"],"cache_control":{"type":"ephemeral"}},
                 {"type":"text","text":"Continue task t1.","cache_control":{"type":"ephemeral"}}
             ])
         );
 
-        let none_raw = body("claude-sonnet-4-5", Some("none"), "w1", "t1", &[], TurnKind::Root, Some(4096)).unwrap();
+        let none_raw =
+            body("claude-sonnet-4-5", Some("none"), "w1", "t1", &[], TurnKind::Root.into(), Some(4096)).unwrap();
         let none_v: Value = serde_json::from_slice(&none_raw).unwrap();
         assert_eq!(none_v["thinking"], json!({"type":"disabled"}));
         assert_eq!(none_v["max_tokens"], 4096);
         assert_eq!(none_v["tool_choice"], json!({"type":"any"}));
         assert_eq!(v["tool_choice"], json!({"type":"auto"}));
-        let legacy_raw = body("claude-sonnet-4-5", None, "w1", "t1", &[], TurnKind::Legacy, Some(4096)).unwrap();
+        let legacy_raw = body("claude-sonnet-4-5", None, "w1", "t1", &[], TurnKind::Legacy.into(), Some(4096)).unwrap();
         let legacy_v: Value = serde_json::from_slice(&legacy_raw).unwrap();
         assert_eq!(legacy_v["tool_choice"], json!({"type":"any","disable_parallel_tool_use":true}));
     }
@@ -1083,7 +1100,7 @@ mod tests {
             json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
             json!({"type":"message_stop"}),
         ]);
-        let decoded = decode_sse(&sse, TurnKind::Root).ok().unwrap();
+        let decoded = decode_sse(&sse, TurnKind::Root.into()).ok().unwrap();
         assert_eq!(decoded.primary_action(), &json!({"op":"finish","text":"anthropic ok"}));
         assert_eq!(decoded.meta.as_ref().unwrap()["thinking_blocks"][0]["signature"], "sig");
 
@@ -1100,7 +1117,7 @@ mod tests {
             json!({"type":"message_stop"}),
         ]);
         assert_eq!(
-            decode_sse(&sse_tool, TurnKind::Node).ok().unwrap().primary_action(),
+            decode_sse(&sse_tool, TurnKind::Node.into()).ok().unwrap().primary_action(),
             &json!({"op":"edit_file","path":"doc.md","old":"a","new":"b"})
         );
 
@@ -1111,7 +1128,10 @@ mod tests {
             json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
             json!({"type":"message_stop"}),
         ]);
-        assert_eq!(decode_sse(&sse_zero_arg, TurnKind::Root).ok().unwrap().primary_action(), &json!({"op":"members"}));
+        assert_eq!(
+            decode_sse(&sse_zero_arg, TurnKind::Root.into()).ok().unwrap().primary_action(),
+            &json!({"op":"members"})
+        );
 
         let tool_json_valid = json!({
             "type": "message",
@@ -1180,7 +1200,14 @@ mod tests {
             "content": [{"type":"text","text":r#"{"op":"finish","text":"cut"#}]
         })
         .to_string();
-        assert!(matches!(decode_json_response(truncated_json.as_bytes(), TurnKind::Node), Err(ModelError::Fatal(_))));
+        assert!(matches!(
+            decode_json_response(truncated_json.as_bytes(), TurnKind::Node),
+            Err(ModelError::InvalidAction(_))
+        ));
+        assert!(matches!(
+            decode_json_response(truncated_json.as_bytes(), TurnKind::Reporter),
+            Err(ModelError::Fatal(_))
+        ));
     }
 
     #[test]

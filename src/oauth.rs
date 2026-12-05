@@ -2,7 +2,7 @@
 //! directory inode (never a profile inode, which changes on atomic replacement).
 mod login;
 
-use crate::{sandbox::fd_path, Result};
+use crate::{fs_util::fd_path, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -78,7 +78,7 @@ fn home() -> Result<Option<PathBuf>> {
 }
 
 /// Includes the prospective store before the first login. Call for both workspace and session.
-/// The sandbox also reserves DIR by name, including when the daemon has a different HOME.
+/// Ensures workspace and session paths remain disjoint from DIR, including when the daemon has a different HOME.
 pub(crate) fn ensure_disjoint(path: &Path) -> Result<()> {
     disjoint(path, home()?.as_deref())
 }

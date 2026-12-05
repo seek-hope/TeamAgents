@@ -1,5 +1,5 @@
 //! Typed wire projections, daemon client, sanitization, and clarification safety tracker.
-use crate::{context::SkillEntry, daemon, patch::preview_patch, sandbox::SandboxMode, Result};
+use crate::{context::SkillEntry, daemon, patch::preview_patch, Result};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -160,13 +160,16 @@ impl StageKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActionPreview {
     ReadFile { path: String, offset: Option<u64>, limit: Option<u64> },
+    EditLines { path: String, edits: Vec<Value> },
     EditFile { path: String, old: String, new: String },
     ApplyPatch { patch: String },
     ListDir { path: String },
     GrepFiles { pattern: String, path: Option<String> },
-    ReadSkill { name: String },
+    ReadSkill { name: String, path: Option<String> },
+    RunSkillScript { name: String, path: String, args: Value },
     McpList { server: Option<String> },
-    McpCall { server: String, tool: String },
+    McpCall { server: String, tool: String, arguments: Value, revision: Option<String> },
+    Truncated { op: String },
     Shell { command: String, timeout_ms: Option<u64> },
     Verify { command: String },
     Other { op: String, summary: String },
@@ -178,11 +181,18 @@ impl ActionPreview {
             return None;
         }
         let op = value["op"].as_str().unwrap_or("?");
+        if value["truncated"] == true {
+            return Some(Self::Truncated { op: op.to_owned() });
+        }
         Some(match op {
             "read_file" => Self::ReadFile {
                 path: value["path"].as_str().unwrap_or("?").to_owned(),
                 offset: value.get("offset").and_then(Value::as_u64),
                 limit: value.get("limit").and_then(Value::as_u64),
+            },
+            "edit_lines" => Self::EditLines {
+                path: value["path"].as_str().unwrap_or("?").to_owned(),
+                edits: value.get("edits").and_then(Value::as_array).cloned().unwrap_or_default(),
             },
             "edit_file" => Self::EditFile {
                 path: value["path"].as_str().unwrap_or("?").to_owned(),
@@ -195,11 +205,20 @@ impl ActionPreview {
                 pattern: value["pattern"].as_str().unwrap_or("").to_owned(),
                 path: value.get("path").and_then(Value::as_str).map(str::to_owned),
             },
-            "read_skill" => Self::ReadSkill { name: value["name"].as_str().unwrap_or("?").to_owned() },
+            "read_skill" => {
+                Self::ReadSkill { name: value["name"].as_str().unwrap_or("?").to_owned(), path: opt_str(value, "path") }
+            }
+            "run_skill_script" => Self::RunSkillScript {
+                name: value["name"].as_str().unwrap_or("?").to_owned(),
+                path: value["path"].as_str().unwrap_or("?").to_owned(),
+                args: value.get("args").cloned().unwrap_or_else(|| json!([])),
+            },
             "mcp_list" => Self::McpList { server: value.get("server").and_then(Value::as_str).map(str::to_owned) },
             "mcp_call" => Self::McpCall {
                 server: value["server"].as_str().unwrap_or("?").to_owned(),
                 tool: value["tool"].as_str().unwrap_or("?").to_owned(),
+                arguments: value.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                revision: opt_str(value, "server_revision"),
             },
             "shell" => Self::Shell {
                 command: value["command"].as_str().unwrap_or("").to_owned(),
@@ -213,22 +232,27 @@ impl ActionPreview {
     pub fn op(&self) -> &str {
         match self {
             Self::ReadFile { .. } => "read_file",
+            Self::EditLines { .. } => "edit_lines",
             Self::EditFile { .. } => "edit_file",
             Self::ApplyPatch { .. } => "apply_patch",
             Self::ListDir { .. } => "list_dir",
             Self::GrepFiles { .. } => "grep_files",
             Self::ReadSkill { .. } => "read_skill",
+            Self::RunSkillScript { .. } => "run_skill_script",
             Self::McpList { .. } => "mcp_list",
             Self::McpCall { .. } => "mcp_call",
             Self::Shell { .. } => "shell",
             Self::Verify { .. } => "verify",
-            Self::Other { op, .. } => op.as_str(),
+            Self::Other { op, .. } | Self::Truncated { op } => op.as_str(),
         }
     }
 
     pub fn label(&self) -> String {
         match self {
-            Self::ReadFile { path, .. } | Self::EditFile { path, .. } | Self::ListDir { path } => path.clone(),
+            Self::ReadFile { path, .. }
+            | Self::EditLines { path, .. }
+            | Self::EditFile { path, .. }
+            | Self::ListDir { path } => path.clone(),
             Self::ApplyPatch { patch } => {
                 preview_patch(patch).into_iter().find(|(k, _)| *k == 'H').map_or_else(|| "patch".into(), |(_, t)| t)
             }
@@ -236,9 +260,11 @@ impl ActionPreview {
                 Some(p) => format!("{pattern} ({p})"),
                 None => pattern.clone(),
             },
-            Self::ReadSkill { name } => name.clone(),
+            Self::ReadSkill { name, path } => format!("{name}:{}", path.as_deref().unwrap_or("SKILL.md")),
+            Self::RunSkillScript { name, path, .. } => format!("{name}:{path}"),
+            Self::Truncated { .. } => "Action preview truncated".into(),
             Self::McpList { server } => server.clone().unwrap_or_else(|| "all".into()),
-            Self::McpCall { server, tool } => format!("{server}:{tool}"),
+            Self::McpCall { server, tool, .. } => format!("{server}:{tool}"),
             Self::Shell { command, .. } | Self::Verify { command } => command.clone(),
             Self::Other { summary, .. } => summary.clone(),
         }
@@ -297,6 +323,16 @@ pub(crate) struct RoundRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WhiteboardWrite {
+    pub key: String,
+    pub mode: String,
+    pub kind: Option<String>,
+    pub content: Option<String>,
+    pub expected_version: Option<u64>,
+    pub mentions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WhiteboardEntry {
     pub key: String,
     pub kind: String,
@@ -306,6 +342,29 @@ pub(crate) struct WhiteboardEntry {
     pub version: u64,
     pub seq: u64,
     pub status: String,
+    pub freshness: String,
+    pub outdated_streak: u64,
+}
+
+impl WhiteboardEntry {
+    pub fn from_value(row: &Value) -> Option<Self> {
+        Some(Self {
+            key: row["key"].as_str()?.to_owned(),
+            kind: row["kind"].as_str().unwrap_or("note").to_owned(),
+            content: row["content"].as_str().unwrap_or("").to_owned(),
+            author_agent: row["author_agent"].as_str().unwrap_or("?").to_owned(),
+            round: row["round"].as_u64().unwrap_or(1),
+            version: row["version"].as_u64().unwrap_or(1),
+            seq: row["seq"].as_u64().unwrap_or(0),
+            status: row["status"].as_str().unwrap_or("active").to_owned(),
+            freshness: row["freshness"].as_str().unwrap_or("up-to-date").to_owned(),
+            outdated_streak: row["outdated_streak"].as_u64().unwrap_or(0),
+        })
+    }
+
+    pub fn freshness_summary(&self) -> String {
+        format!("freshness: {}, outdated_streak: {}/2", sanitize_inline(&self.freshness), self.outdated_streak)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,7 +427,6 @@ pub(crate) struct TaskRecord {
     pub turns_used: Option<u64>,
     pub turn_budget: Option<u64>,
     pub policy: Option<Policy>,
-    pub sandbox: Option<String>,
     pub question: Option<String>,
     pub stage_error: Option<String>,
     pub verification: Option<Verification>,
@@ -381,6 +439,7 @@ pub(crate) struct TaskRecord {
     pub whiteboard_seq: u64,
     pub whiteboard: Vec<WhiteboardEntry>,
     pub evidence: Vec<EvidenceEntry>,
+    pub evidence_truncated: bool,
     pub tree_nodes: Vec<TreeNode>,
     pub leaf_results: Vec<LeafResult>,
     pub subtree_receipts: Vec<SubtreeReceipt>,
@@ -496,22 +555,7 @@ impl TaskRecord {
 
         let whiteboard = value["whiteboard"]
             .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|r| {
-                        Some(WhiteboardEntry {
-                            key: r["key"].as_str()?.to_owned(),
-                            kind: r["kind"].as_str().unwrap_or("note").to_owned(),
-                            content: r["content"].as_str().unwrap_or("").to_owned(),
-                            author_agent: r["author_agent"].as_str().unwrap_or("?").to_owned(),
-                            round: r["round"].as_u64().unwrap_or(1),
-                            version: r["version"].as_u64().unwrap_or(1),
-                            seq: r["seq"].as_u64().unwrap_or(0),
-                            status: r["status"].as_str().unwrap_or("active").to_owned(),
-                        })
-                    })
-                    .collect()
-            })
+            .map(|rows| rows.iter().filter_map(WhiteboardEntry::from_value).collect())
             .unwrap_or_default();
 
         let plan = value["plan"]
@@ -566,7 +610,6 @@ impl TaskRecord {
             turns_used: value["turns_used"].as_u64(),
             turn_budget: value["turn_budget"].as_u64(),
             policy: Policy::parse(value["policy"].as_str()),
-            sandbox: opt_str(value, "sandbox"),
             question: opt_str(value, "question"),
             stage_error: opt_str(value, "stage_error"),
             verification: opt_str(value, "verification").as_deref().map(Verification::parse),
@@ -579,6 +622,7 @@ impl TaskRecord {
             whiteboard_seq: value["whiteboard_seq"].as_u64().unwrap_or(0),
             whiteboard,
             evidence,
+            evidence_truncated: value["evidence_truncated"].as_bool().unwrap_or(false),
             tree_nodes,
             leaf_results,
             subtree_receipts,
@@ -821,6 +865,14 @@ impl Client {
         TaskRecord::from_value(&self.call(json!({"op":"status", "id":id}))?)
     }
 
+    pub fn evidence_page(&self, id: &str, cursor: Option<&str>) -> Result<Value> {
+        let mut body = json!({"op":"evidence", "id":id});
+        if let Some(cursor) = cursor {
+            body["cursor"] = json!(cursor);
+        }
+        self.call(body)
+    }
+
     pub fn members(&self) -> Result<Vec<Member>> {
         let Value::Array(rows) = self.call(json!({"op":"members"}))? else {
             return Err("invalid members response".into());
@@ -887,28 +939,11 @@ impl Client {
             .collect()
     }
 
-    pub fn submit_full(
-        &self,
-        agent: &str,
-        text: &str,
-        review: bool,
-        check: Option<&str>,
-        sandbox: SandboxMode,
-    ) -> Result<Value> {
+    pub fn submit_full(&self, agent: &str, text: &str, review: bool, check: Option<&str>) -> Result<Value> {
         if text.trim().is_empty() {
             return Err("a nonempty task prompt is required".into());
         }
         let mut body = json!({"op":"submit", "agent":agent, "text":text, "review":review});
-        match sandbox {
-            SandboxMode::Direct => {}
-            SandboxMode::Staged => {
-                body["staged"] = json!(true);
-                body["sandbox"] = json!("staged");
-            }
-            SandboxMode::ReadOnly => {
-                body["sandbox"] = json!("read_only");
-            }
-        }
         if let Some(command) = check {
             body["check"] = json!(command);
         }
@@ -917,28 +952,11 @@ impl Client {
         Ok(receipt)
     }
 
-    pub fn continue_full(
-        &self,
-        id: &str,
-        text: &str,
-        review: bool,
-        check: Option<&str>,
-        sandbox: SandboxMode,
-    ) -> Result<Value> {
+    pub fn continue_full(&self, id: &str, text: &str, review: bool, check: Option<&str>) -> Result<Value> {
         if text.trim().is_empty() {
             return Err("a nonempty task prompt is required".into());
         }
         let mut body = json!({"op":"continue", "id":id, "text":text, "review":review});
-        match sandbox {
-            SandboxMode::Direct => {}
-            SandboxMode::Staged => {
-                body["staged"] = json!(true);
-                body["sandbox"] = json!("staged");
-            }
-            SandboxMode::ReadOnly => {
-                body["sandbox"] = json!("read_only");
-            }
-        }
         if let Some(command) = check {
             body["check"] = json!(command);
         }
@@ -983,20 +1001,19 @@ impl Client {
         Ok(rows.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
     }
 
-    pub fn wb_write(
-        &self,
-        id: &str,
-        key: &str,
-        mode: &str,
-        kind: Option<&str>,
-        content: Option<&str>,
-    ) -> Result<Value> {
-        let mut body = json!({"op":"wb_write", "id":id, "key":key, "mode":mode});
-        if let Some(k) = kind {
-            body["kind"] = json!(k);
+    pub fn wb_write(&self, id: &str, write: &WhiteboardWrite) -> Result<Value> {
+        let mut body = json!({"op":"wb_write", "id":id, "key":write.key, "mode":write.mode});
+        if let Some(kind) = &write.kind {
+            body["kind"] = json!(kind);
         }
-        if let Some(c) = content {
-            body["content"] = json!(c);
+        if let Some(content) = &write.content {
+            body["content"] = json!(content);
+        }
+        if let Some(ver) = write.expected_version {
+            body["expected_version"] = json!(ver);
+        }
+        if !write.mentions.is_empty() {
+            body["mentions"] = json!(write.mentions);
         }
         self.call(body)
     }

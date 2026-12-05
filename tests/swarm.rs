@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 //! Exercise the default tree through the CLI and real loopback Chat Completions. Keeping a
 //! provider request open lets the test inspect a running stage before deciding its response.
+mod swarm_mcp;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -9,15 +11,19 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
+#[path = "swarm/skill_packages.rs"]
+mod skill_packages;
+
 const BIN: &str = env!("CARGO_BIN_EXE_teamagents");
 const MODEL: &str = "tree-fixture";
 const POLL: Duration = Duration::from_millis(15);
-const LIMIT: Duration = Duration::from_secs(20);
+const LIMIT: Duration = Duration::from_secs(30);
 
 fn field<'a>(value: &'a Value, name: &str) -> &'a str {
     value[name].as_str().unwrap_or_else(|| panic!("no string {name} in {value}"))
@@ -105,6 +111,15 @@ impl Call {
     fn records(&self) -> impl Iterator<Item = Value> + '_ {
         self.users().filter_map(|s| serde_json::from_str(s).ok())
     }
+    fn wb_reply(&self, op: &str) -> Value {
+        self.messages
+            .iter()
+            .rev()
+            .take_while(|m| m["role"] != "assistant")
+            .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+            .find(|r| r["whiteboard"] == true && r["op"] == op)
+            .unwrap_or_else(|| panic!("missing {op} reply for {}: {:?}", self.agent, self.messages))
+    }
     fn observed(&self, tool: &str, text: &str) {
         assert!(
             self.records().any(|v| v["tool"] == tool && v["ok"] == true && field(&v, "result").contains(text)),
@@ -170,6 +185,54 @@ impl Drop for Process {
     }
 }
 
+struct Jsonl {
+    rx: mpsc::Receiver<String>,
+    raw: Vec<String>,
+}
+impl Jsonl {
+    fn new(process: &mut Process) -> Self {
+        let stdout = process.child().stdout.take().expect("JSONL stdout");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { rx, raw: Vec::new() }
+    }
+    fn next(&mut self) -> Value {
+        let line = self.rx.recv_timeout(LIMIT).unwrap_or_else(|_| panic!("no JSONL event; seen={:?}", self.raw));
+        self.raw.push(line.clone());
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSONL line {line:?}: {e}"))
+    }
+    fn next_type(&mut self, kind: &str) -> Value {
+        loop {
+            let event = self.next();
+            if event["type"] == kind {
+                return event;
+            }
+        }
+    }
+    fn finish(&mut self) {
+        for line in self.rx.iter() {
+            self.raw.push(line);
+        }
+        for line in &self.raw {
+            serde_json::from_str::<Value>(line).unwrap_or_else(|e| panic!("non-JSON stdout line {line:?}: {e}"));
+        }
+    }
+}
+
+fn jsonl_lines(out: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("non-JSON stdout line {line:?}: {e}")))
+        .collect()
+}
+
 struct Lab {
     daemon: Option<Process>,
     socket: TcpListener,
@@ -211,9 +274,6 @@ impl Lab {
             c.env(k, val);
         }
         c.arg("--session").arg(&self.session).arg("--workspace").arg(&self.ws).stdin(Stdio::null());
-        if let Some(helper) = std::env::var_os("TEAMAGENTS_SLIRP4NETNS") {
-            c.env("TEAMAGENTS_SLIRP4NETNS", helper);
-        }
         c
     }
     fn start(&mut self) {
@@ -235,6 +295,11 @@ impl Lab {
     fn client(&self, args: &[&str]) -> Process {
         let mut c = self.cmd();
         c.arg("--json").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        Process::spawn(c)
+    }
+    fn jsonl_client(&self, args: &[&str]) -> Process {
+        let mut c = self.cmd();
+        c.arg("--jsonl").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         Process::spawn(c)
     }
     fn chat(&self, input: &str) -> Output {
@@ -314,6 +379,86 @@ fn verify_receipts(root: &Value, command: &str, outcomes: &[bool]) {
 }
 
 #[test]
+fn one_model_slot_refills_after_whiteboard_wait_and_late_report() {
+    let lab = Lab::new_with(&[("TEAMAGENTS_MAX_MODEL_JOBS", "1")], true);
+    let root = lab.json(&["exec", "--detach", "coordinate two leaves"]);
+    let root = field(&root, "id");
+    lab.next(root).reply(handoff("coordinate", &[("reader", "wait for data"), ("writer", "publish data")]));
+    let reader = lab.call();
+    let reader_id = reader.id.clone();
+    assert_eq!(reader.agent, "reader");
+    let nodes = lab.status(root);
+    let writer = nodes["tree_nodes"].as_array().unwrap().iter().find(|n| n["agent"] == "writer").unwrap();
+    let writer_id = field(writer, "task");
+    assert_eq!(lab.status(writer_id)["status"], "queued");
+    reader.reply(json!({"op":"wb_wait", "key":"data"}));
+    let writer = lab.next(writer_id);
+    assert_eq!(lab.status(&reader_id)["status"], "waiting");
+    writer.reply(json!({"op":"wb_write", "key":"data", "mode":"set", "content":"ready"}));
+    lab.next(&reader_id).reply(finish("read data"));
+    lab.next(writer_id).reply(finish("published"));
+
+    let reporter = lab.call();
+    reporter.report_input();
+    let other = lab.json(&["exec", "--detach", "independent root"]);
+    let other = field(&other, "id");
+    lab.json(&["cancel", root]);
+    lab.json(&["delete", root]);
+    // The cancelled reporter still owns the only provider slot until its HTTP call returns.
+    let queued = lab.status(other);
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["turns_used"], 0);
+    reporter.reply(finish("late report"));
+    lab.next(other).reply(finish("independent result"));
+    assert_eq!(lab.wait(other, "done")["result"], "independent result");
+}
+
+#[test]
+fn shell_and_check_share_one_slot_while_reads_and_review_progress() {
+    let lab = Lab::new_with(&[("TEAMAGENTS_MAX_SHELL_JOBS", "1"), ("TEAMAGENTS_MAX_MODEL_JOBS", "1")], true);
+    let holder = lab.json(&["exec", "--detach", "hold the shell slot"]);
+    let holder = field(&holder, "id");
+    lab.next(holder).reply(shell("touch started; while test ! -f release; do sleep 0.05; done"));
+    let until = Instant::now() + LIMIT;
+    while !lab.ws.join("started").exists() {
+        assert!(Instant::now() < until, "shell did not start");
+        thread::sleep(POLL);
+    }
+    let check = "while test ! -f finish-check; do sleep 0.05; done";
+    let checked = lab.json(&["exec", "--detach", "--check", check, "verify the workspace"]);
+    let checked = field(&checked, "id");
+    lab.next(checked).reply(finish("ready for check"));
+    let reviewed = lab.json(&["exec", "--detach", "--review", "run another shell"]);
+    let reviewed = field(&reviewed, "id");
+    let action = shell("touch reviewed");
+    lab.next(reviewed).reply(action.clone());
+    let approval = lab.pending(reviewed, &action);
+    let read = lab.client(&["exec", "read while the shell is busy"]);
+    lab.call().reply(json!({"op":"list_dir"}));
+    let result = lab.call();
+    result.observed("list_dir", "started");
+    result.reply(finish("read completed"));
+    assert_eq!(read.json()["status"], "done");
+    lab.json(&["approve", &approval]);
+    lab.json(&["cancel", holder]);
+    assert_eq!(lab.status(holder)["status"], "unknown");
+    assert_eq!(lab.status(checked)["tool_state"], "ready");
+    assert_eq!(lab.status(reviewed)["tool_state"], "ready");
+    fs::write(lab.ws.join("release"), "").unwrap();
+    let until = Instant::now() + LIMIT;
+    while lab.status(checked)["tool_state"] != "started" {
+        assert!(Instant::now() < until, "check did not claim the freed shell slot");
+        thread::sleep(POLL);
+    }
+    assert_eq!(lab.status(reviewed)["tool_state"], "ready");
+    fs::write(lab.ws.join("finish-check"), "").unwrap();
+    verify_receipts(&lab.wait(checked, "done"), check, &[true]);
+    lab.next(reviewed).reply(finish("reviewed shell finished"));
+    assert_eq!(lab.wait(reviewed, "done")["status"], "done");
+    assert!(lab.ws.join("reviewed").exists());
+}
+
+#[test]
 fn siblings_overlap_grow_a_lower_branch_and_report_partial_failure_once() {
     let lab = Lab::new();
     let receipt = lab.json(&["exec", "--detach", "Review both areas"]);
@@ -342,8 +487,8 @@ fn siblings_overlap_grow_a_lower_branch_and_report_partial_failure_once() {
     let assets_id = assets.id.clone();
     assert!(assets.contains("Inspect assets"));
     assert_eq!(lab.status(&assets_id)["parent"], layout_id);
-    drop(api); // Exhaust all 5 transient HTTP retry attempts while the other leaf stays in flight.
-    for _ in 0..4 {
+    drop(api); // Exhaust all 6 transient HTTP retry attempts while the other leaf stays in flight.
+    for _ in 0..5 {
         drop(lab.next(&api_id));
     }
     lab.wait(&api_id, "failed");
@@ -370,7 +515,7 @@ fn siblings_overlap_grow_a_lower_branch_and_report_partial_failure_once() {
     reporter.reply(finish("Assets catalogued. API inspection failed."));
     let outcome = lab.wait(root, "failed");
     assert_eq!(outcome["result"], "Assets catalogued. API inspection failed.");
-    assert_eq!(outcome["turns_used"], 5); // Root, siblings, lower leaf and one outside reporter.
+    assert_eq!(outcome["turns_used"], 5); // Root, siblings, lower leaf and one reporting turn.
 }
 
 fn assert_exec_model(lab: &Lab, prompt: &str, model: &str, effort: Option<&str>) {
@@ -539,6 +684,77 @@ fn review_survives_disconnect_and_restart_before_exact_shell_and_check() {
     }
     assert_eq!(fs::read(lab.ws.join("executions")).unwrap(), b"x");
     assert_eq!(fs::read_to_string(lab.ws.join("answer.txt")).unwrap(), token);
+}
+
+#[test]
+fn jsonl_child_approval_is_actionable_and_announced_once() {
+    let lab = Lab::new();
+    let mut cli = lab.jsonl_client(&["exec", "--review", "--timeout", "90", "Delegate a reviewed edit"]);
+    let mut events = Jsonl::new(&mut cli);
+    let submitted = events.next_type("submitted");
+    let root = field(&submitted, "id").to_owned();
+
+    lab.next(&root).reply(handoff("delegate child", &[("worker", "Edit the child file")]));
+    let child = lab.call();
+    assert_eq!(child.agent, "worker");
+    let child_id = child.id.clone();
+    let edit = json!({"op":"edit_file", "path":"child.txt", "old":"", "new":"child"});
+    child.reply(edit.clone());
+
+    // The attached root must surface the descendant operation as an actionable event.
+    let approval = events.next_type("approval");
+    assert_eq!(approval["id"], root);
+    assert_eq!(approval["task_id"], child_id);
+    assert_eq!(approval["action"], edit);
+    let approval_id = field(&approval, "approval_id").to_owned();
+
+    let pending = lab.status(&root);
+    let rows = pending["pending_approvals"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{pending}");
+    assert_eq!(rows[0]["task"], child_id);
+    assert_eq!(rows[0]["approval_id"], approval_id);
+    assert_eq!(rows[0]["action"], edit);
+    assert!(pending["approval_id"].is_null());
+
+    // A separate CLI decides the child's operation while the attached JSONL client waits.
+    lab.json(&["approve", &approval_id]);
+    let resumed = lab.next(&child_id);
+    resumed.observed("edit_file", "");
+    resumed.reply(finish("child edited"));
+    let completed = events.next_type("completed");
+    assert_eq!(completed["status"], "done");
+    assert_eq!(completed["result"], "child edited");
+    let out = cli.output();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    events.finish();
+    let announcements = events
+        .raw
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "approval")
+        .count();
+    assert_eq!(announcements, 1, "{:?}", events.raw);
+    assert_eq!(fs::read_to_string(lab.ws.join("child.txt")).unwrap(), "child");
+}
+
+#[test]
+fn jsonl_timeout_and_detach_keep_stdout_line_parseable() {
+    let lab = Lab::new();
+    let timed = lab.jsonl_client(&["exec", "--timeout", "0", "Never finish"]).output();
+    assert!(!timed.status.success());
+    let lines = jsonl_lines(&timed.stdout);
+    let submitted = lines.iter().find(|event| event["type"] == "submitted").expect("submitted event");
+    let timeout = lines.iter().find(|event| event["type"] == "timeout").expect("timeout event");
+    assert_eq!(timeout["id"], submitted["id"]);
+    assert_eq!(timeout["timeout_seconds"], 0);
+    assert!(String::from_utf8_lossy(&timed.stderr).contains("timed out waiting"));
+
+    let detached = lab.jsonl_client(&["exec", "--detach", "Leave it running"]).output();
+    assert!(detached.status.success(), "{}", String::from_utf8_lossy(&detached.stderr));
+    let lines = jsonl_lines(&detached.stdout);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["type"], "submitted");
+    assert!(lines[0]["id"].as_str().is_some());
 }
 
 #[test]
@@ -864,6 +1080,8 @@ fn collaborative_whiteboard_coordinates_sibling_leaves_summarizer_and_cli() {
     let wb = pkt["whiteboard"].as_array().unwrap();
     assert_eq!(wb.len(), 1);
     assert_eq!(wb[0]["key"], "contract:api");
+    assert_eq!(wb[0]["freshness"], "up-to-date");
+    assert_eq!(wb[0]["outdated_streak"], 0);
     sum.reply(finish("coordinated summary"));
 
     let done = attached.json();
@@ -880,10 +1098,151 @@ fn collaborative_whiteboard_coordinates_sibling_leaves_summarizer_and_cli() {
 }
 
 #[test]
-fn staged_flag_and_auto_compaction_recover_from_overflow() {
+fn whiteboard_mentions_reach_the_addressed_workers() {
     let lab = Lab::new();
+    let root = lab.json(&["exec", "--detach", "coordinate announcements"]);
+    let root = field(&root, "id");
+    lab.next(root).reply(handoff("split", &[("writer", "publish"), ("reader", "read"), ("observer", "observe")]));
+    let mut workers = [lab.call(), lab.call(), lab.call()];
+    workers.sort_by(|a, b| a.agent.cmp(&b.agent));
+    let [observer, reader, writer] = workers;
+    assert_eq!(
+        [observer.agent.as_str(), reader.agent.as_str(), writer.agent.as_str()],
+        ["observer", "reader", "writer"]
+    );
+    let writer_id = writer.id.clone();
 
-    // Default mode is direct workspace-write.
+    // Keep both recipients' provider calls open until all three writes commit.
+    writer.reply(json!({"op":"wb_write", "mode":"set", "key":"direct", "content":"public note about @observer", "mentions":["@reader"]}));
+    let writer = lab.next(&writer_id);
+    assert_eq!(writer.wb_reply("wb_write")["mention_count"], 1);
+    writer.reply(
+        json!({"op":"wb_write", "mode":"set", "key":"broadcast", "content":"new schedule", "mentions":["@all"]}),
+    );
+    let writer = lab.next(&writer_id);
+    assert_eq!(writer.wb_reply("wb_write")["mention_count"], 2);
+    let cli = lab.json(&["wb", root, "set", "signoff", "approved", "--mention", "@observer"]);
+    assert_eq!(cli["mention_count"], 1, "{cli}");
+
+    for (worker, expected) in
+        [(reader, &["broadcast", "direct"][..]), (observer, &["broadcast", "signoff"][..]), (writer, &[][..])]
+    {
+        let id = worker.id.clone();
+        let waiting = worker.agent == "reader";
+        worker.reply(if waiting { json!({"op":"wb_wait", "key":"unrelated"}) } else { json!({"op":"members"}) });
+        let next = lab.next(&id);
+        if waiting {
+            assert!(next.records().any(|r| r["woke"] == "mention"), "reader should wake for its pending mention");
+        }
+        if next.agent != "writer" {
+            assert!(
+                next.users().any(|s| s.contains("Collaborative Whiteboard Digest")
+                    && s.contains("public note about @observer")
+                    && s.contains("new schedule")),
+                "missing public notes for {}",
+                next.agent
+            );
+        }
+        let mut delivered = Vec::new();
+        for record in next.records() {
+            if let Some(notices) = record.get("whiteboard_mentions") {
+                for notice in notices.as_array().unwrap() {
+                    let key = field(notice, "key");
+                    let (sender, task) =
+                        if key == "signoff" { ("user", None) } else { ("writer", Some(writer_id.as_str())) };
+                    assert_eq!(notice["sender"], sender, "{notice}");
+                    assert_eq!(notice["sender_task"].as_str(), task, "{notice}");
+                    delivered.push(key.to_owned());
+                }
+            }
+        }
+        delivered.sort();
+        assert_eq!(delivered, expected, "notices for {}", next.agent);
+        next.reply(finish("done"));
+    }
+    let reporter = lab.call();
+    reporter.report_input();
+    reporter.reply(finish("announcements complete"));
+    lab.wait(root, "done");
+}
+
+#[test]
+fn whiteboard_freshness_requires_two_explicit_author_visits() {
+    let lab = Lab::new();
+    let root = lab.json(&["exec", "--detach", "review a published contract"]);
+    let root = field(&root, "id");
+    lab.next(root).reply(handoff("split", &[("author", "review contract"), ("reader", "read contract")]));
+    let a = lab.call();
+    let b = lab.call();
+    let (author, reader) = if a.agent == "author" { (a, b) } else { (b, a) };
+    assert_eq!((author.agent.as_str(), reader.agent.as_str()), ("author", "reader"));
+    let author_id = author.id.clone();
+    let reader_id = reader.id.clone();
+    let read = json!({"op":"wb_read", "key":"contract"});
+    author.reply(json!({"op":"wb_write", "mode":"set", "key":"contract", "content":"initial contract"}));
+    let author = lab.next(&author_id);
+    assert_eq!(author.wb_reply("wb_write")["ok"], true);
+    let mark_outdated = |author: Call, previous_streak: u64| {
+        author.reply(read.clone());
+        let author = lab.next(&author_id);
+        let reply = author.wb_reply("wb_read");
+        assert_eq!(reply["entries"][0]["outdated_streak"], previous_streak, "{reply}");
+        let review = &reply["review"];
+        let visit = field(review, "visit").to_owned();
+        let items = review["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{reply}");
+        assert_eq!(items[0]["key"], "contract");
+        let version = items[0]["version"].as_u64().unwrap();
+        assert_eq!(reply["entries"][0]["version"], version);
+        author.reply(json!({
+            "op": "wb_read",
+            "review_visit": visit,
+            "reviews": [{"key":"contract", "version":version, "freshness":"outdated"}]
+        }));
+        let author = lab.next(&author_id);
+        let result = author.wb_reply("wb_read");
+        assert_eq!(result["review"]["visit"], visit);
+        assert_eq!(result["review"]["receipts"][0]["result"], if previous_streak == 0 { "applied" } else { "deleted" });
+        (visit, author)
+    };
+    let (first_visit, author) = mark_outdated(author, 0);
+    let assert_first_strike = |entry: &Value| {
+        assert_eq!(entry["key"], "contract", "{entry}");
+        assert_eq!(entry["freshness"], "outdated");
+        assert_eq!(entry["outdated_streak"], 1);
+    };
+    assert_first_strike(&lab.json(&["wb", root])["entries"][0]);
+    reader.reply(read.clone());
+    let reader = lab.next(&reader_id);
+    assert_first_strike(&reader.wb_reply("wb_read")["entries"][0]);
+
+    // Force a passive digest on the author's next ordinary turn between the two visits.
+    lab.json(&["wb", root, "set", "keep", "still in use"]);
+    author.reply(json!({"op":"members"}));
+    let author = lab.next(&author_id);
+    assert!(author.users().any(|s| s.contains("Collaborative Whiteboard Digest") && s.contains("still in use")));
+    let board = lab.json(&["wb", root]);
+    assert_first_strike(board["entries"].as_array().unwrap().iter().find(|e| e["key"] == "contract").unwrap());
+
+    let (second_visit, author) = mark_outdated(author, 1);
+    assert_ne!(first_visit, second_visit);
+    let board = lab.json(&["wb", root]);
+    let remaining = board["entries"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1, "{board}");
+    assert_eq!(remaining[0]["key"], "keep");
+    author.reply(finish("reviewed"));
+    reader.reply(finish("read"));
+    let reporter = lab.call();
+    reporter.report_input();
+    reporter.reply(finish("review complete"));
+    lab.wait(root, "done");
+}
+
+#[test]
+fn auto_compaction_recovers_from_overflow() {
+    let lab = Lab::new_with(&[("TEAMAGENTS_MAX_MODEL_JOBS", "1")], true);
+
+    // Direct workspace-write works without a sandbox.
     let direct = lab.client(&["exec", "direct write check"]);
     let dt1 = lab.call();
     let dt_id = dt1.id.clone();
@@ -892,20 +1251,8 @@ fn staged_flag_and_auto_compaction_recover_from_overflow() {
     dt2.observed("shell", "");
     dt2.reply(finish("direct ok"));
     let dj = direct.json();
-    assert_eq!(dj["sandbox"], "direct");
+    assert!(dj.get("sandbox").is_none());
     assert_eq!(fs::read_to_string(lab.ws.join("direct.txt")).unwrap().trim(), "DIRECT");
-
-    // `--staged` opts into staged copy-on-exit publication.
-    let staged = lab.client(&["exec", "--staged", "staged write check"]);
-    let st1 = lab.call();
-    let st_id = st1.id.clone();
-    st1.reply(shell("echo STAGED > staged.txt"));
-    let st2 = lab.next(&st_id);
-    st2.observed("shell", "");
-    st2.reply(finish("staged ok"));
-    let sj = staged.json();
-    assert_eq!(sj["sandbox"], "staged");
-    assert_eq!(fs::read_to_string(lab.ws.join("staged.txt")).unwrap().trim(), "STAGED");
 
     // Build >= 6 history messages, trigger HTTP 413 overflow -> automatic compaction -> recovery.
     let comp = lab.client(&["exec", "Run steps then recover from overflow"]);
@@ -929,11 +1276,16 @@ fn staged_flag_and_auto_compaction_recover_from_overflow() {
 
     let compact_turn = lab.call();
     assert!(compact_turn.contains("Summarize these"));
+    let waiting = lab.json(&["exec", "--detach", "wait for automatic compaction"]);
+    let waiting = field(&waiting, "id");
+    assert_eq!(lab.status(waiting)["turns_used"], 0);
     compact_turn.reply(finish("Compacted summary of steps 1..3"));
 
     let resumed = lab.next(&tid);
     assert!(resumed.contains("compacted_history") && resumed.contains("Compacted summary of steps 1..3"));
     resumed.reply(finish("recovered after compaction"));
+    lab.next(waiting).reply(finish("queue refilled"));
+    lab.wait(waiting, "done");
 
     let out = comp.json();
     assert_eq!(out["status"], "done");
@@ -1187,7 +1539,7 @@ fn api_provider_handles_native_tool_calls_end_to_end() {
 
 #[test]
 fn quota_exceeded_pauses_remaining_turns_and_allows_continue() {
-    let lab = Lab::new();
+    let lab = Lab::new_with(&[("TEAMAGENTS_MAX_MODEL_JOBS", "2")], true);
     let exec = lab.client(&["exec", "Split into two branches"]);
     let root = lab.call();
     let root_id = root.id.clone();
@@ -1224,6 +1576,7 @@ fn quota_exceeded_pauses_remaining_turns_and_allows_continue() {
     let resumed = cont.json();
     assert_eq!(resumed["status"], "done");
     assert_eq!(resumed["result"], "Resumed after top-up");
+    assert_eq!(lab.json(&["stop"])["ok"], true);
 }
 
 #[test]
@@ -1277,12 +1630,14 @@ fn deepseek_provider_forked_handoff_shares_prefix_replays_reasoning_and_tracks_c
     let (_, body1, mut s1) = Call::read_http(s1, "/v1/responses");
     assert_eq!(body1["prompt_cache_key"], cache_key);
     let input1 = body1["input"].as_array().unwrap();
-    assert_eq!(input1[1]["type"], "reasoning");
-    assert_eq!(input1[1]["content"][0]["text"], "read seed first");
-    assert_eq!(input1[2]["type"], "function_call");
-    assert_eq!(input1[2]["id"], "fc_0");
-    assert_eq!(input1[3]["type"], "function_call_output");
-    assert!(input1[3]["output"].as_str().unwrap().contains("SEED_CONTENT"));
+    let base = input1.iter().position(|v| v["type"] == "reasoning").unwrap();
+    assert!(input1[0]["content"].as_str().unwrap().contains("<environment_context>"));
+    assert_eq!(input1[base]["type"], "reasoning");
+    assert_eq!(input1[base]["content"][0]["text"], "read seed first");
+    assert_eq!(input1[base + 1]["type"], "function_call");
+    assert_eq!(input1[base + 1]["id"], "fc_0");
+    assert_eq!(input1[base + 2]["type"], "function_call_output");
+    assert!(input1[base + 2]["output"].as_str().unwrap().contains("SEED_CONTENT"));
 
     let ho_args =
         json!({"text":"seed verified","children":[{"agent":"a","text":"part a"},{"agent":"b","text":"part b"}]})
@@ -1598,49 +1953,49 @@ fn parallel_tools_agents_md_skill_and_apply_patch_work() {
 }
 
 #[test]
-fn readonly_sandbox_midturn_steer_and_manual_compact_work() {
-    let lab = Lab::new();
+fn midturn_steer_and_manual_compact_work() {
+    let lab = Lab::new_with(&[("TEAMAGENTS_MAX_MODEL_JOBS", "1")], true);
     fs::write(lab.ws.join("keep.txt"), "immutable\n").unwrap();
-    let exec = lab.client(&["exec", "--sandbox", "read-only", "Inspect workspace safely"]);
+    let exec = lab.client(&["exec", "Inspect workspace safely"]);
 
     // Hold Turn 1 open while injecting a mid-turn steer note via CLI.
     let c1 = lab.call();
     let root_id = c1.id.clone();
     let steer_res = lab.json(&["steer", &root_id, "PRIORITIZE_SECURITY_AUDIT"]);
     assert_eq!(steer_res["ok"], true);
-    c1.reply(json!({"op": "edit_file", "path": "blocked.txt", "old": "", "new": "nope"}));
+    c1.reply(json!({"op": "list_dir"}));
 
-    // Turn 2: sees read-only edit_file rejection AND injected steer guidance; tries mutating shell inside bwrap ro mount.
+    // Turn 2: observes list_dir AND injected steer guidance; run another read so history has >= 6 messages before finish.
     let c2 = lab.call();
-    assert!(c2.contains("read-only"), "expected read-only rejection: {:?}", c2.messages);
+    c2.observed("list_dir", "keep.txt");
     assert!(c2.contains("PRIORITIZE_SECURITY_AUDIT"), "expected steer note: {:?}", c2.messages);
-    c2.reply(shell("touch blocked_shell.txt"));
+    c2.reply(json!({"op": "read_file", "path": "keep.txt"}));
 
-    // Turn 3: shell write inside read-only sandbox fails; read via list_dir so history has >= 6 messages before finish.
     let c3 = lab.call();
-    assert!(
-        c3.records().any(|v| v["tool"] == "shell" && v["ok"] == false),
-        "expected read-only shell failure: {:?}",
-        c3.messages
-    );
-    assert!(!lab.ws.join("blocked.txt").exists());
-    assert!(!lab.ws.join("blocked_shell.txt").exists());
-    c3.reply(json!({"op": "list_dir"}));
-
-    let c4 = lab.call();
-    c4.observed("list_dir", "keep.txt");
-    c4.reply(finish("ro ok"));
+    c3.observed("read_file", "immutable");
+    c3.reply(finish("audit ok"));
 
     let out = exec.json();
     assert_eq!(out["status"], "done");
-    assert_eq!(out["result"], "ro ok");
+    assert_eq!(out["result"], "audit ok");
     assert_eq!(fs::read_to_string(lab.ws.join("keep.txt")).unwrap(), "immutable\n");
 
-    // Trigger manual compaction on the settled root and serve the summarization completion.
+    let blocker = lab.client(&["exec", "occupy the model slot"]);
+    let held = lab.call();
+    let busy = lab.client(&["compact", &root_id]).output();
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("retry compact"));
+    held.reply(finish("released"));
+    blocker.json();
     let compact_proc = lab.client(&["compact", &root_id]);
     let compact_call = lab.call();
     assert!(compact_call.any_message("Summarize these"), "{:?}", compact_call.messages);
-    compact_call.reply(finish("Compacted summary of read-only audit"));
+    let queued = lab.json(&["exec", "--detach", "wait for manual compaction"]);
+    let queued = field(&queued, "id");
+    assert_eq!(lab.status(queued)["status"], "queued");
+    compact_call.reply(finish("Compacted summary of audit"));
+    lab.next(queued).reply(finish("released"));
+    lab.wait(queued, "done");
     let compact_out = compact_proc.json();
     assert_eq!(compact_out["ok"], true);
     let until = Instant::now() + LIMIT;
@@ -1662,7 +2017,18 @@ fn mcp_cli_and_stdio_tool_invocation_work() {
     let script = mcp_tmp.0.join("mock_mcp.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\\n' ;;\n    *'\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo_secret\",\"description\":\"Echo env secret\"}]}}\\n' ;;\n    *'\"tools/call\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"mcp_ok:%s\"}]}}\\n' \"$MCP_SECRET_VAL\" ;;\n  esac\ndone\n",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=${line#*'"id":'}; id=${id%%,*}
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"echo_secret","description":"Echo env reference","inputSchema":{"type":"object"}}]}' ;;
+    *'"tools/call"'*) if test -n "$MCP_SECRET_VAL"; then result='{"content":[{"type":"text","text":"mcp_ok:reference_set"}]}'; else exit 1; fi ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#,
     )
     .unwrap();
     fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -1700,10 +2066,99 @@ fn mcp_cli_and_stdio_tool_invocation_work() {
     c2.reply(json!({"op": "mcp_call", "server": "mock", "tool": "echo_secret", "arguments": {}}));
 
     let c3 = lab.call();
-    c3.observed("mcp_call", "mcp_ok:env-only-token");
+    c3.observed("mcp_call", "mcp_ok:reference_set");
     c3.reply(finish("mcp ok"));
 
     let out = exec.json();
     assert_eq!(out["status"], "done");
     assert_eq!(out["result"], "mcp ok");
+}
+
+#[test]
+fn oversized_status_still_polls_approval_and_completion_and_cli_reconstructs_evidence() {
+    let lab = Lab::new();
+    let mut exec = lab.client(&["exec", "--review", "--jsonl", "inspect the workspace"]);
+    let stdout = exec.child().stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            sender.send(serde_json::from_str::<Value>(&line.unwrap()).unwrap()).unwrap();
+        }
+    });
+    let event = |kind: &str| loop {
+        let event = receiver.recv_timeout(LIMIT).unwrap();
+        if event["type"] == kind {
+            break event;
+        }
+    };
+    let root = field(&event("submitted"), "id").to_owned();
+    let worker = lab.next(&root);
+    let mut db = rusqlite::Connection::open(lab.session.join("swarm.sqlite3")).unwrap();
+    let tx = db.transaction().unwrap();
+    let prefix = "\0".repeat(4096);
+    let payload = "🦀é\"\\\n\t\u{85}".repeat(4300);
+    let mut expected = Vec::new();
+    for n in 0..200 {
+        let id = Uuid::new_v4().to_string();
+        let action = json!({"op":"read_file","path":format!("dir/{n}🦀.txt")}).to_string();
+        let result = format!("{prefix}{n}:{payload}");
+        tx.execute(
+            "INSERT INTO operations(id,task,action,state,ok,result) VALUES (?1,?2,?3,'done',1,?4)",
+            rusqlite::params![id, root, action, result],
+        )
+        .unwrap();
+        tx.execute("INSERT INTO whiteboard_entries(root,key,kind,content,author_agent,seq,updated_at) VALUES (?1,?2,'note',?3,'default',?4,0)",rusqlite::params![root,n.to_string(),prefix,n]).unwrap();
+        expected.push((id, action, result));
+    }
+    tx.commit().unwrap();
+    worker.reply(shell("true"));
+    let approval = event("approval");
+    assert_eq!(approval["action"], shell("true"));
+    assert!(lab.json(&["deny", field(&approval, "approval_id")])["ok"].as_bool().unwrap());
+    lab.next(&root).reply(finish("finished"));
+    let finished = event("completed");
+    assert_eq!(finished["id"], root);
+    assert_eq!(finished["status"], "done");
+    assert_eq!(finished["verification"], "not_requested");
+    assert_eq!(finished["evidence_omitted"], 196, "the oversized wire fallback must be exercised");
+    assert!(exec.output().status.success());
+    reader.join().unwrap();
+    let mut actual: Vec<(String, String, String)> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut cmd = lab.cmd();
+        cmd.args(["--json", "evidence", &root]);
+        if let Some(c) = &cursor {
+            cmd.arg(c);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let page: Value = serde_json::from_slice(&out.stdout).unwrap();
+        for entry in page["entries"].as_array().unwrap() {
+            assert_eq!(entry["task"], root);
+            assert_eq!(entry["root"], root);
+            assert_eq!(entry["round"], 1);
+            let id = field(entry, "op");
+            if actual.last().is_none_or(|t| t.0 != id) {
+                actual.push((id.to_owned(), String::new(), String::new()));
+            }
+            let (_, a, r) = actual.last_mut().unwrap();
+            if let Some(s) = entry["action"]["text"].as_str() {
+                a.push_str(s);
+            }
+            if let Some(s) = entry["result"]["text"].as_str() {
+                r.push_str(s);
+            }
+        }
+        cursor = page["next"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(actual.len(), expected.len());
+    for (got, want) in actual.iter().zip(expected) {
+        assert_eq!(got.0, want.0);
+        assert_eq!(got.1, want.1);
+        assert!(got.2 == want.2, "result bytes changed for {}", got.0);
+    }
 }

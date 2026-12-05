@@ -6,7 +6,6 @@ mod ui;
 
 use crate::{
     protocol::{preview, Client},
-    sandbox::SandboxMode,
     Result,
 };
 use crossterm::{
@@ -85,12 +84,58 @@ fn fetch_snapshot(client: &Client) -> (BackendEvent, bool) {
     (BackendEvent::Snapshot { tasks, members, model, providers }, active)
 }
 
+// A single ASCII JSON line can be wrapped at any terminal width without hiding controls, bidi marks,
+// or the end of a long argument. Preserve JSON semantics with UTF-16 escapes for non-ASCII text.
+fn exact_action(status: &serde_json::Value, approval_id: &str) -> Result<String> {
+    let matches = |row: &serde_json::Value| row["approval_id"].as_str() == Some(approval_id);
+    let action = status["pending_approvals"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| matches(row)))
+        .or_else(|| matches(status).then_some(status))
+        .and_then(|row| row.get("action"))
+        .filter(|action| action.is_object() && action["truncated"] != true)
+        .ok_or("Exact pending action unavailable")?;
+    let mut text = String::new();
+    for ch in action.to_string().chars() {
+        if ch.is_ascii_graphic() || ch == ' ' {
+            text.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                use std::fmt::Write;
+                write!(text, "\\u{unit:04x}").unwrap();
+            }
+        }
+    }
+    Ok(text)
+}
+
 fn handle_command(client: &Client, cmd: UiCommand, tx: &Sender<BackendEvent>) -> bool {
     match cmd {
         UiCommand::Quit => return false,
         UiCommand::RefreshAll => {
             let (snap, _) = fetch_snapshot(client);
             let _ = tx.send(snap);
+        }
+        UiCommand::InspectApproval { task, approval_id } => {
+            let result =
+                client.call(serde_json::json!({"op":"status", "id":task})).and_then(|v| exact_action(&v, &approval_id));
+            let _ = tx.send(BackendEvent::ApprovalLoaded { approval_id, result });
+        }
+        UiCommand::ManageMcp(args) => {
+            let evt = match crate::cli::mcp_slash(&args, false) {
+                Ok(text) => BackendEvent::TextOverlay {
+                    title: "MCP".into(),
+                    lines: text.lines().map(str::to_owned).collect(),
+                    is_diff: false,
+                },
+                Err(error) => BackendEvent::CommandOutcome {
+                    message: None,
+                    error: Some(error),
+                    select_task: None,
+                    refresh: false,
+                },
+            };
+            let _ = tx.send(evt);
         }
         UiCommand::FetchDetail(id) => {
             let detail = client.status(&id).map(Box::new);
@@ -100,8 +145,8 @@ fn handle_command(client: &Client, cmd: UiCommand, tx: &Sender<BackendEvent>) ->
             let result = client.model_list(provider.as_deref());
             let _ = tx.send(BackendEvent::ModelsCatalog { provider, result });
         }
-        UiCommand::Submit { agent, text, review, sandbox, check } => {
-            let outcome = match client.submit_full(&agent, &text, review, check.as_deref(), sandbox) {
+        UiCommand::Submit { agent, text, review, check } => {
+            let outcome = match client.submit_full(&agent, &text, review, check.as_deref()) {
                 Ok(receipt) => {
                     let id = receipt["id"].as_str().map(str::to_owned);
                     let msg = format!("Submitted {} to @{agent}", id.as_deref().unwrap_or("task"));
@@ -113,8 +158,8 @@ fn handle_command(client: &Client, cmd: UiCommand, tx: &Sender<BackendEvent>) ->
             };
             let _ = tx.send(outcome);
         }
-        UiCommand::Continue { id, text, review, sandbox, check } => {
-            let outcome = match client.continue_full(&id, &text, review, check.as_deref(), sandbox) {
+        UiCommand::Continue { id, text, review, check } => {
+            let outcome = match client.continue_full(&id, &text, review, check.as_deref()) {
                 Ok(receipt) => {
                     let root = receipt["id"].as_str().map(str::to_owned);
                     let node = receipt["node"].as_str().unwrap_or(&id);
@@ -135,11 +180,11 @@ fn handle_command(client: &Client, cmd: UiCommand, tx: &Sender<BackendEvent>) ->
             let outcome = match client
                 .diff(base.as_deref(), None)
                 .map(|diff| crate::cli::build_review_prompt(&target_desc, None, &diff))
-                .and_then(|prompt| client.submit_full(&agent, &prompt, review, check.as_deref(), SandboxMode::ReadOnly))
+                .and_then(|prompt| client.submit_full(&agent, &prompt, review, check.as_deref()))
             {
                 Ok(receipt) => {
                     let id = receipt["id"].as_str().map(str::to_owned);
-                    let msg = format!("Started read-only review {} with @{agent}", id.as_deref().unwrap_or("task"));
+                    let msg = format!("Started code review {} with @{agent}", id.as_deref().unwrap_or("task"));
                     BackendEvent::CommandOutcome { message: Some(msg), error: None, select_task: id, refresh: true }
                 }
                 Err(e) => {
@@ -198,18 +243,12 @@ fn handle_command(client: &Client, cmd: UiCommand, tx: &Sender<BackendEvent>) ->
         }
         UiCommand::LoadSkills => {
             let evt = match client.skills() {
-                Ok(skills) => {
-                    let mut lines = Vec::new();
-                    if skills.is_empty() {
-                        lines.push("No local SKILL.md skills discovered for this workspace.".into());
-                    } else {
-                        for s in skills {
-                            lines.push(format!("[{}] {}", s.name, s.description));
-                            lines.push(format!("    path: {}", s.path));
-                        }
-                    }
+                Ok(skills) if !skills.is_empty() && skills.iter().all(|s| s.id.is_empty()) => {
+                    // Older daemons can list documentation, but do not support package selection.
+                    let lines = skills.iter().map(|s| format!("[{}] {} ({})", s.name, s.description, s.path)).collect();
                     BackendEvent::TextOverlay { title: "Local Skills".into(), lines, is_diff: false }
                 }
+                Ok(skills) => BackendEvent::SkillsLoaded { skills, open: true },
                 Err(e) => {
                     BackendEvent::CommandOutcome { message: None, error: Some(e), select_task: None, refresh: false }
                 }
@@ -255,10 +294,10 @@ fn handle_command(client: &Client, cmd: UiCommand, tx: &Sender<BackendEvent>) ->
             };
             let _ = tx.send(evt);
         }
-        UiCommand::WbWrite { root_id, key, mode, kind, content } => {
-            let outcome = match client.wb_write(&root_id, &key, &mode, kind.as_deref(), content.as_deref()) {
-                Ok(_) => BackendEvent::CommandOutcome {
-                    message: Some(format!("Whiteboard {mode}: {key}")),
+        UiCommand::WbWrite { root_id, write } => {
+            let outcome = match client.wb_write(&root_id, &write) {
+                Ok(receipt) => BackendEvent::CommandOutcome {
+                    message: Some(crate::cli::wb_write_receipt(&receipt)),
                     error: None,
                     select_task: Some(root_id),
                     refresh: true,
@@ -411,6 +450,15 @@ fn handle_command(client: &Client, cmd: UiCommand, tx: &Sender<BackendEvent>) ->
     true
 }
 
+fn load_completions(client: &Client, tx: &Sender<BackendEvent>) {
+    if let Ok(files) = client.workspace_files(1000) {
+        let _ = tx.send(BackendEvent::FilesLoaded(files));
+    }
+    if let Ok(skills) = client.skills() {
+        let _ = tx.send(BackendEvent::SkillsLoaded { skills, open: false });
+    }
+}
+
 fn spawn_backend(client: Client, cmd_rx: Receiver<UiCommand>, evt_tx: Sender<BackendEvent>) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut files_loaded = false;
@@ -420,11 +468,7 @@ fn spawn_backend(client: Client, cmd_rx: Receiver<UiCommand>, evt_tx: Sender<Bac
         }
         if client.supports_codex_v1() {
             files_loaded = true;
-            if let Ok(files) = client.workspace_files(1000) {
-                if evt_tx.send(BackendEvent::FilesLoaded(files)).is_err() {
-                    return;
-                }
-            }
+            load_completions(&client, &evt_tx);
         }
         loop {
             let wait = if active { ACTIVE_POLL } else { IDLE_POLL };
@@ -447,11 +491,7 @@ fn spawn_backend(client: Client, cmd_rx: Receiver<UiCommand>, evt_tx: Sender<Bac
                     }
                     if !files_loaded && client.supports_codex_v1() {
                         files_loaded = true;
-                        if let Ok(files) = client.workspace_files(1000) {
-                            if evt_tx.send(BackendEvent::FilesLoaded(files)).is_err() {
-                                break;
-                            }
-                        }
+                        load_completions(&client, &evt_tx);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -460,13 +500,7 @@ fn spawn_backend(client: Client, cmd_rx: Receiver<UiCommand>, evt_tx: Sender<Bac
     })
 }
 
-pub(crate) fn run(
-    client: Client,
-    agent: String,
-    review: bool,
-    sandbox: SandboxMode,
-    initial_select: Option<String>,
-) -> Result<()> {
+pub(crate) fn run(client: Client, agent: String, review: bool, initial_select: Option<String>) -> Result<()> {
     let workspace_name = client
         .workspace
         .file_name()
@@ -482,7 +516,7 @@ pub(crate) fn run(
     let (evt_tx, evt_rx) = mpsc::channel();
     let worker = spawn_backend(client, cmd_rx, evt_tx);
 
-    let mut state = AppState::new(workspace_name, agent, review, sandbox);
+    let mut state = AppState::new(workspace_name, agent, review);
     state.pending_select_task = initial_select;
     let mut hits = HitMap::default();
     let mut dirty = true;

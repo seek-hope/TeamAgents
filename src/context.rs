@@ -1,7 +1,7 @@
 //! Workspace context discovery: hierarchical AGENTS.md, local skills, git diff/status, and @file index.
-use crate::{sandbox::SandboxMode, Result};
+use crate::Result;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::Read,
@@ -10,17 +10,14 @@ use std::{
     process::Command,
 };
 
-const INSTRUCTIONS_LIMIT: usize = 64 * 1024;
-const SKILL_LIMIT: usize = 128 * 1024;
-const DIFF_LIMIT: usize = 256 * 1024;
+mod skill_files;
+mod skill_metadata;
+mod skills;
+pub(crate) use skill_metadata::SkillEntry;
+pub(crate) use skills::{authorize_skill, authorized_skill_dir, discover_skills, explicit_skill_ids, read_open_skill};
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SkillEntry {
-    pub name: String,
-    pub description: String,
-    pub path: String,
-    pub scope: String,
-}
+const INSTRUCTIONS_LIMIT: usize = 64 * 1024;
+const DIFF_LIMIT: usize = 256 * 1024;
 
 fn read_bounded_regular(path: &Path, limit: usize) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
@@ -51,17 +48,20 @@ fn git_root_ancestor(workspace: &Path) -> Option<PathBuf> {
 
 /// Discover global (`teamagents/AGENTS.md`) and repo (`AGENTS.override.md` / `AGENTS.md`) instructions.
 pub(crate) fn discover_instructions(workspace: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut total = 0usize;
-
     let global_path = if let Some(explicit) = env::var_os("TEAMAGENTS_GLOBAL_INSTRUCTIONS_FILE") {
         let p = PathBuf::from(explicit);
         (!p.as_os_str().is_empty()).then_some(p)
     } else {
         xdg_config_root().map(|cfg| cfg.join("teamagents/AGENTS.md"))
     };
+    instructions_from(workspace, global_path.as_deref())
+}
+
+fn instructions_from(workspace: &Path, global_path: Option<&Path>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut total = 0;
     if let Some(path) = global_path {
-        if let Some(text) = read_bounded_regular(&path, INSTRUCTIONS_LIMIT) {
+        if let Some(text) = read_bounded_regular(path, INSTRUCTIONS_LIMIT) {
             total += text.len();
             out.push((path.display().to_string(), text));
         }
@@ -111,91 +111,6 @@ pub(crate) fn discover_instructions(workspace: &Path) -> Vec<(String, String)> {
     out
 }
 
-fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
-    let mut name = fallback_name.to_owned();
-    let mut desc = String::new();
-    let mut lines = raw.lines();
-    if lines.next().is_some_and(|l| l.trim() == "---") {
-        for line in lines.by_ref() {
-            let trimmed = line.trim();
-            if trimmed == "---" {
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
-                match k.trim() {
-                    "name" if !val.is_empty() => name = val.to_owned(),
-                    "description" if !val.is_empty() => desc = val.to_owned(),
-                    _ => {}
-                }
-            }
-        }
-    }
-    if desc.is_empty() {
-        desc = raw
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && *l != "---" && !l.starts_with('#'))
-            .unwrap_or("Local skill instructions")
-            .to_owned();
-    }
-    (name, desc)
-}
-
-fn scan_skill_root(root: &Path, scope: &str, out: &mut BTreeMap<String, SkillEntry>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let dir_path = entry.path();
-        if fs::symlink_metadata(&dir_path).ok().is_none_or(|m| m.file_type().is_symlink() || !m.is_dir()) {
-            continue;
-        }
-        let skill_md = dir_path.join("SKILL.md");
-        let Some(text) = read_bounded_regular(&skill_md, SKILL_LIMIT) else {
-            continue;
-        };
-        let folder = entry.file_name().to_string_lossy().into_owned();
-        let (name, description) = parse_skill_frontmatter(&text, &folder);
-        out.insert(
-            name.clone(),
-            SkillEntry { name, description, path: skill_md.display().to_string(), scope: scope.to_owned() },
-        );
-    }
-}
-
-/// Discover `SKILL.md` skills from global directories and repo `.agents/skills` / `.teamagents/skills`.
-pub(crate) fn discover_skills(workspace: &Path) -> Vec<SkillEntry> {
-    let mut by_name = BTreeMap::new();
-    if let Some(raw) = env::var_os("TEAMAGENTS_SKILLS_DIRS") {
-        let s = raw.to_string_lossy();
-        for dir in s.split(':').filter(|d| !d.trim().is_empty()) {
-            scan_skill_root(Path::new(dir), "global", &mut by_name);
-        }
-    } else {
-        if let Some(cfg) = xdg_config_root() {
-            scan_skill_root(&cfg.join("teamagents/skills"), "global", &mut by_name);
-        }
-        if let Some(home) = env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
-            scan_skill_root(&home.join(".agents/skills"), "global", &mut by_name);
-            scan_skill_root(&home.join(".codex/skills"), "global", &mut by_name);
-        }
-    }
-    scan_skill_root(&workspace.join(".agents/skills"), "repo", &mut by_name);
-    scan_skill_root(&workspace.join(".teamagents/skills"), "repo", &mut by_name);
-    by_name.into_values().collect()
-}
-
-pub(crate) fn read_skill_doc(workspace: &Path, name: &str) -> Result<String> {
-    let trimmed = name.trim();
-    let skills = discover_skills(workspace);
-    let Some(entry) = skills.into_iter().find(|s| s.name == trimmed) else {
-        return Err(format!("unknown skill {trimmed:?}"));
-    };
-    read_bounded_regular(Path::new(&entry.path), SKILL_LIMIT)
-        .ok_or_else(|| format!("unable to read skill {trimmed:?} (missing or exceeds 128 KiB)"))
-}
-
 fn valid_git_ref(raw: &str) -> Result<&str> {
     let t = raw.trim();
     if t.is_empty() || t.starts_with('-') || t.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
@@ -233,8 +148,15 @@ pub(crate) fn git_diff_summary(workspace: &Path, base: Option<&str>, commit: Opt
         let diff = run_git(workspace, &["diff", &range])?;
         return Ok(bound_diff_text(diff));
     }
-    let status = run_git(workspace, &["status", "--short"]).unwrap_or_default();
-    let diff = run_git(workspace, &["diff", "HEAD"]).or_else(|_| run_git(workspace, &["diff"])).unwrap_or_default();
+    let status = run_git(workspace, &["status", "--short"])?;
+    let diff = if run_git(workspace, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        run_git(workspace, &["diff", "HEAD"])?
+    } else {
+        // Before the first commit the index and working tree can each contain changes.
+        let staged = run_git(workspace, &["diff", "--cached"])?;
+        let unstaged = run_git(workspace, &["diff"])?;
+        format!("{staged}{unstaged}")
+    };
     if status.trim().is_empty() && diff.trim().is_empty() {
         return Ok("Working tree is clean (no uncommitted changes).".into());
     }
@@ -302,63 +224,121 @@ pub(crate) fn workspace_file_index(workspace: &Path, max_files: usize) -> Vec<St
     files.into_iter().collect()
 }
 
-/// Assemble an optional Codex-style workspace context prefix injected once at root submission.
-/// Returns `None` when no repository instructions, git repo, skills, MCP servers, or read-only mode apply.
-pub(crate) fn build_root_context_prefix(
+fn top_level_layout_and_markers(workspace: &Path) -> (Vec<String>, Vec<&'static str>) {
+    const MARKERS: &[&str] = &[
+        "Cargo.toml",
+        "pyproject.toml",
+        "setup.py",
+        "package.json",
+        "Makefile",
+        "justfile",
+        "go.mod",
+        "CMakeLists.txt",
+        "pom.xml",
+        "build.gradle",
+        "pytest.ini",
+    ];
+    let mut entries = BTreeSet::new();
+    if let Ok(rd) = fs::read_dir(workspace) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(".teamagents-")
+                || matches!(name_str.as_ref(), ".git" | "node_modules" | "__pycache__" | ".venv" | "venv")
+            {
+                continue;
+            }
+            let is_dir = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
+            let label = if is_dir { format!("{name_str}/") } else { name_str.into_owned() };
+            entries.insert(label);
+            if entries.len() >= 40 {
+                break;
+            }
+        }
+    }
+    let detected = MARKERS.iter().copied().filter(|m| workspace.join(m).is_file()).collect();
+    (entries.into_iter().collect(), detected)
+}
+
+fn assemble_root_context(
     workspace: &Path,
-    sandbox: SandboxMode,
     mcp_servers: &[String],
-) -> Option<String> {
-    let instructions = discover_instructions(workspace);
-    let skills = discover_skills(workspace);
+    prompt: &str,
+    include_host: bool,
+) -> Result<(Option<String>, Vec<String>)> {
+    let instructions = if include_host { discover_instructions(workspace) } else { instructions_from(workspace, None) };
+    #[cfg(test)]
+    let round = if include_host {
+        skills::round(workspace, prompt, true, mcp_servers)?
+    } else {
+        skills::repo_round(workspace, prompt, true, mcp_servers)?
+    };
+    #[cfg(not(test))]
+    let round = {
+        let _ = include_host;
+        skills::round(workspace, prompt, true, mcp_servers)?
+    };
+    let available = skills::descriptions(&round.catalog);
     let git_info = git_branch_snapshot(workspace);
+    let (layout, markers) = top_level_layout_and_markers(workspace);
 
     if instructions.is_empty()
-        && skills.is_empty()
+        && available.is_none()
+        && round.explicit.is_none()
         && git_info.is_none()
         && mcp_servers.is_empty()
-        && !sandbox.is_read_only()
+        && layout.is_empty()
     {
-        return None;
+        return Ok((None, round.activated));
     }
 
     let mut sections = Vec::new();
-    let mut meta_lines = vec![format!("Workspace: {}", workspace.display()), format!("Sandbox: {}", sandbox.as_str())];
-    if sandbox.is_read_only() {
-        meta_lines.push("Read-only mode active: inspect and analyze without modifying workspace files.".into());
-    }
+    let mut meta_lines =
+        vec![format!("OS: {}/{}", env::consts::OS, env::consts::ARCH), format!("Workspace: {}", workspace.display())];
     if let Some(git) = git_info {
         meta_lines.push(format!("Git: {git}"));
+    }
+    if !markers.is_empty() {
+        meta_lines.push(format!("Detected project files: {}", markers.join(", ")));
+    }
+    if !layout.is_empty() {
+        meta_lines.push(format!("Top-level layout: {}", layout.join(", ")));
     }
     if !mcp_servers.is_empty() {
         meta_lines.push(format!("Configured MCP servers (use mcp_list / mcp_call): {}", mcp_servers.join(", ")));
     }
     sections.push(format!("<environment_context>\n{}\n</environment_context>", meta_lines.join("\n")));
 
-    if !skills.is_empty() {
-        let mut list =
-            String::from("<available_skills>\nCall `read_skill` with the exact name before using a skill:\n");
-        for s in &skills {
-            list.push_str(&format!("- {} ({}): {}\n", s.name, s.scope, s.description));
-        }
-        list.push_str("</available_skills>");
-        sections.push(list);
-    }
+    sections.extend(available);
+    sections.extend(round.explicit);
 
     for (source, body) in instructions {
         sections.push(format!("<instructions source=\"{source}\">\n{body}\n</instructions>"));
     }
 
-    Some(sections.join("\n\n"))
+    Ok((Some(sections.join("\n\n")), round.activated))
+}
+
+/// Assemble the root context and the matching durable grants from the same catalog pass.
+pub(crate) fn build_root_context_prefix(
+    workspace: &Path,
+    mcp_servers: &[String],
+    prompt: &str,
+) -> Result<(Option<String>, Vec<String>)> {
+    assemble_root_context(workspace, mcp_servers, prompt, true)
+}
+
+pub(crate) fn build_continue_context(workspace: &Path, prompt: &str) -> Result<(Option<String>, Vec<String>)> {
+    if !prompt.contains('$') {
+        return Ok((None, Vec::new()));
+    }
+    let round = skills::round(workspace, prompt, false, &crate::mcp::configured_server_names())?;
+    Ok((round.explicit, round.activated))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
@@ -374,45 +354,27 @@ mod tests {
     }
 
     #[test]
-    fn discovers_hierarchical_agents_md_and_local_skills() {
-        let _guard = ENV_LOCK.lock().unwrap();
+    fn discovers_hierarchical_agents_md() {
         let root = Temp::new();
         fs::create_dir(root.0.join(".git")).unwrap();
-        fs::create_dir_all(root.0.join("apps/web/.agents/skills/rust-review")).unwrap();
+        let ws = root.0.join("apps/web");
+        fs::create_dir_all(&ws).unwrap();
         fs::write(root.0.join("AGENTS.md"), "root rule\n").unwrap();
         fs::write(root.0.join("apps/AGENTS.md"), "apps default\n").unwrap();
         fs::write(root.0.join("apps/AGENTS.override.md"), "apps override\n").unwrap();
-        fs::write(
-            root.0.join("apps/web/.agents/skills/rust-review/SKILL.md"),
-            "---\nname: rust-review\ndescription: Audit unsafe blocks\n---\n# Body\nCheck SAFETY comments.\n",
-        )
-        .unwrap();
-
-        let prev_global = env::var_os("TEAMAGENTS_GLOBAL_INSTRUCTIONS_FILE");
-        let prev_skills = env::var_os("TEAMAGENTS_SKILLS_DIRS");
-        env::set_var("TEAMAGENTS_GLOBAL_INSTRUCTIONS_FILE", "");
-        env::set_var("TEAMAGENTS_SKILLS_DIRS", "");
-
-        let ws = root.0.join("apps/web");
-        let instr = discover_instructions(&ws);
+        let instr = instructions_from(&ws, None);
         let texts: Vec<&str> = instr.iter().map(|(_, t)| t.as_str()).collect();
         assert_eq!(texts, vec!["root rule", "apps override"]);
+    }
 
-        let skills = discover_skills(&ws);
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].name, "rust-review");
-        assert_eq!(skills[0].description, "Audit unsafe blocks");
-        let doc = read_skill_doc(&ws, "rust-review").unwrap();
-        assert!(doc.contains("Check SAFETY comments."));
-        assert!(read_skill_doc(&ws, "../escape").is_err());
-
-        match prev_global {
-            Some(v) => env::set_var("TEAMAGENTS_GLOBAL_INSTRUCTIONS_FILE", v),
-            None => env::remove_var("TEAMAGENTS_GLOBAL_INSTRUCTIONS_FILE"),
-        }
-        match prev_skills {
-            Some(v) => env::set_var("TEAMAGENTS_SKILLS_DIRS", v),
-            None => env::remove_var("TEAMAGENTS_SKILLS_DIRS"),
-        }
+    #[test]
+    fn builds_static_environment_snapshot_with_layout_and_markers() {
+        let ws = Temp::new();
+        assert!(assemble_root_context(&ws.0, &[], "hi", false).unwrap().0.is_none());
+        fs::create_dir(ws.0.join("src")).unwrap();
+        fs::write(ws.0.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        let (ctx, _) = assemble_root_context(&ws.0, &[], "hi", false).unwrap();
+        let ctx = ctx.unwrap();
+        assert!(ctx.contains("OS: ") && ctx.contains("Detected project files: Cargo.toml") && ctx.contains("src/"));
     }
 }

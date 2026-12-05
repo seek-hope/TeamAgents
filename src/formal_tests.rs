@@ -1048,7 +1048,7 @@ fn formal_compaction_termination_and_progress_all_lengths() {
             assert!(before <= 10);
             break;
         };
-        s.apply_compaction(&root, job.head_keep, job.tail_keep, "checkpoint summary").unwrap();
+        s.apply_compaction(&root, &job.snapshot, "checkpoint summary").unwrap();
         t = s.claim().unwrap().unwrap();
         let after = t.messages.len();
         assert!(after < before, "real store compaction failed to shrink history: {before} -> {after}");

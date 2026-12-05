@@ -5,7 +5,7 @@ use super::{
     read_stream_with_lines,
     responses::{decode_sse, emit_responses_stream_line, StreamDecodeErr},
     retry_delay, send_with_redirects, valid_model_id, wait_rate_limit, ModelError, ModelOutput, ModelSettings,
-    StreamCallback, WireOptions, HTTP_MAX_ATTEMPTS, HTTP_RETRY_BASE, LIMIT, STREAM_LIMIT, TIMEOUT,
+    StreamCallback, TurnTools, WireOptions, HTTP_MAX_ATTEMPTS, HTTP_RETRY_BASE, LIMIT, STREAM_LIMIT, TIMEOUT,
 };
 use crate::{protocol::TurnKind, Result};
 use ring::digest::{digest, Digest, SHA256};
@@ -272,7 +272,7 @@ pub(super) fn complete(
     agent: &str,
     task: &str,
     history: &[Value],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     on_stream: Option<StreamCallback<'_>>,
 ) -> std::result::Result<ModelOutput, ModelError> {
     static CACHE: ModelCache = ModelCache(Mutex::new(None));
@@ -284,7 +284,7 @@ pub(super) fn complete(
         task,
         None,
         history,
-        kind,
+        turn,
         WireOptions::for_wire(WireProtocol::ChatGpt),
     )
     .map_err(ModelError::Fatal)?;
@@ -292,7 +292,7 @@ pub(super) fn complete(
         RESPONSES,
         |url, send_auth| auth_request(http_agent(TIMEOUT).post(url), token, send_auth),
         &bytes,
-        kind,
+        turn,
         HTTP_RETRY_BASE,
         on_stream,
     )
@@ -322,9 +322,10 @@ fn map_stream_err(err: StreamDecodeErr, kind: TurnKind) -> std::result::Result<M
 
 fn infer_response(
     outcome: std::result::Result<ureq::Response, ureq::Error>,
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     on_stream: Option<StreamCallback<'_>>,
 ) -> std::result::Result<std::result::Result<ModelOutput, ModelError>, RetryErr> {
+    let kind = turn.kind;
     let r = check_or_retry(outcome)?;
     // Some gateways omit the SSE media type. Only a validated terminal event authorizes an action.
     let (raw_media, stream_bytes) = match read_stream_with_lines(r, STREAM_LIMIT, |line| {
@@ -356,7 +357,7 @@ fn infer_response(
         let first = text.lines().find(|line| !line.is_empty()).unwrap_or("");
         let framed = ["event:", "data:", ":"].iter().any(|prefix| first.starts_with(prefix));
         if media == "text/event-stream" || (media != "text/html" && framed) {
-            return match decode_sse(text, kind, TEXT_ONLY, INVALID) {
+            return match decode_sse(text, turn, TEXT_ONLY, INVALID) {
                 Ok(v) => Ok(Ok(v)),
                 Err(e) => map_stream_err(e, kind).map(Err),
             };
@@ -386,7 +387,7 @@ fn infer_with_retry(
     initial_url: &str,
     mut build: impl FnMut(&str, bool) -> Result<ureq::Request>,
     bytes: &[u8],
-    kind: TurnKind,
+    turn: TurnTools<'_>,
     retry_base: Duration,
     on_stream: Option<StreamCallback<'_>>,
 ) -> std::result::Result<ModelOutput, ModelError> {
@@ -396,10 +397,10 @@ fn infer_with_retry(
             Ok(build(url, send_auth)?.set("Content-Type", "application/json").set("Accept", "text/event-stream"))
         })
         .map_err(ModelError::Fatal)?;
-        match infer_response(outcome, kind, on_stream) {
+        match infer_response(outcome, turn, on_stream) {
             Ok(outcome) => return outcome,
             Err(RetryErr::Compaction(msg)) => {
-                if kind == TurnKind::Reporter {
+                if turn.kind == TurnKind::Reporter {
                     return Err(ModelError::Fatal(msg));
                 }
                 return Err(ModelError::NeedsCompaction(msg));
@@ -419,7 +420,7 @@ fn infer_with_retry(
 #[cfg(test)]
 fn infer(req: ureq::Request, bytes: &[u8], kind: TurnKind) -> std::result::Result<Value, ModelError> {
     let outcome = req.set("Content-Type", "application/json").set("Accept", "text/event-stream").send_bytes(bytes);
-    match infer_response(outcome, kind, None) {
+    match infer_response(outcome, kind.into(), None) {
         Ok(res) => res.map(|o| o.primary_action().clone()),
         Err(RetryErr::Compaction(msg)) if kind != TurnKind::Reporter => Err(ModelError::NeedsCompaction(msg)),
         Err(RetryErr::Quota(msg)) => Err(ModelError::QuotaExceeded(msg)),
@@ -429,7 +430,7 @@ fn infer(req: ureq::Request, bytes: &[u8], kind: TurnKind) -> std::result::Resul
 
 #[cfg(test)]
 fn decode(stream: &str, kind: TurnKind) -> std::result::Result<Value, ModelError> {
-    match decode_sse(stream, kind, TEXT_ONLY, INVALID) {
+    match decode_sse(stream, kind.into(), TEXT_ONLY, INVALID) {
         Ok(v) => Ok(v.primary_action().clone()),
         Err(e) => match map_stream_err(e, kind) {
             Ok(m) => Err(m),
@@ -605,7 +606,7 @@ mod tests {
             "task-id",
             None,
             &history,
-            TurnKind::Node,
+            TurnKind::Node.into(),
             WireOptions::for_wire(WireProtocol::ChatGpt),
         )
         .unwrap();
@@ -615,9 +616,16 @@ mod tests {
         assert_eq!(line.trim_end(), "POST /v1/responses HTTP/1.1");
         assert!(headers.contains("Bearer offline-fixture") && headers.contains("text/event-stream"));
         let wire: Value = serde_json::from_slice(&bytes).unwrap();
-        let expected_tools: Vec<Value> = super::super::tool_specs(TurnKind::Node)
+        let expected_tools: Vec<Value> = super::super::tool_specs(TurnKind::Node.into())
             .into_iter()
-            .map(|s| json!({"type":"function","name":s.name,"description":s.description,"parameters":s.parameters}))
+            .map(|s| {
+                let mut tool =
+                    json!({"type":"function","name":s.name,"description":s.description,"parameters":s.parameters});
+                if s.non_strict() {
+                    tool["strict"] = json!(false);
+                }
+                tool
+            })
             .collect();
         assert_eq!(
             wire,
@@ -697,7 +705,7 @@ mod tests {
             &format!("http://{addr}/start"),
             |url, send_auth| auth_request(http_agent(TIMEOUT).post(url), TOKEN, send_auth),
             b"{}",
-            TurnKind::Root,
+            TurnKind::Root.into(),
             Duration::from_millis(1),
             None,
         )
